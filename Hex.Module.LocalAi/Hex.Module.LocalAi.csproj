@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Optional Local AI & llama.cpp module: local GGUF model catalog, llama-server supervisor,
+       Local AI window diagnostics & model setup, AI Edit model routing, and headless LocalAgent mode. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <OutputType>Library</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050</WarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <HexRoot Condition="'$(HexRoot)' == ''">$(MSBuildThisFileDirectory)..\..\</HexRoot>
+    <HorizonRoot Condition="'$(HorizonRoot)' == ''">$(HexRoot)horizon\</HorizonRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hex" />
+    <InternalsVisibleTo Include="Hex.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(HexRoot)Hex.Platform\Hex.Platform.csproj" />
+    <ProjectReference Include="$(HexRoot)Hex.Core\Hex.Core.csproj" />
+    <ProjectReference Include="$(HexRoot)Hex.Shell\Hex.Shell.csproj" />
+    <ProjectReference Include="$(HexRoot)Hex.Dawn\Hex.Dawn.csproj" />
+    <ProjectReference Include="..\Hex.Prediction.Runtime\Hex.Prediction.Runtime.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon\Horizon.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon.UI\Horizon.UI.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon.Tooling\Horizon.Tooling.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon.HIDL\Horizon.HIDL.csproj" />
+  </ItemGroup>
+
+</Project>

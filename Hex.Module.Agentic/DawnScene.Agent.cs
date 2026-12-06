@@ -93,7 +93,7 @@ internal sealed partial class AgenticController
                 ShowAgentsPanel();
             }
 
-            if (LinkRunsOnPeer() is not null)
+            if (HasLinkRunsOnPeer)
                 Draft();
             else if (!AgentOfferHost(Draft))
                 Say(Said("agents_panel.no_agents"));
@@ -118,16 +118,16 @@ internal sealed partial class AgenticController
     /// </summary>
     private bool AgentOfferHost(Action again)
     {
-        if (LinkRunsOnDevices().FirstOrDefault() is not { } host)
+        if (LinkRunsOnDevices().FirstOrDefault() is not { } peerDevice)
             return false;
-        string name = LinkNameOf(host.Device.Id, host.Device.Name), go = Said("link.ai_run_on_go", ("device", name));
+        string name = LinkNameOf(peerDevice.Id, peerDevice.Name), go = Said("link.ai_run_on_go", ("device", name));
         Context.Windows.Ask(Said("link.ai_run_on_title"), Said("link.ai_run_on_text", ("device", name)), [Said("link.pair_cancel"), go], answer =>
         {
             if (answer != go)
                 return;
             ShowAgentsPanel();
             NewAgentChat();
-            LinkPickRunsOn(host.Device.Id);
+            LinkPickRunsOn(peerDevice.Id);
             again();
         });
         return true;
@@ -149,7 +149,7 @@ internal sealed partial class AgenticController
     {
         if (CaptureAgentContext() is not { } captured) return;
         // No agent system here: the device a new chat can run on is offered (hex_link_spawn when it's sent)
-        if (AgentFor(null) is null && LinkRunsOnPeer() is null && AgentOfferHost(() => RequestAgent(kind)))
+        if (AgentFor(null) is null && !HasLinkRunsOnPeer && AgentOfferHost(() => RequestAgent(kind)))
             return;
         // Keep an existing draft editable, rather than replacing unsent instructions.
         EnsureAgentsPanel();

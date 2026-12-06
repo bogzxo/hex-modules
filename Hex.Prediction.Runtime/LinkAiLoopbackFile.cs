@@ -30,7 +30,7 @@ internal static class LinkAiLoopbackFile
                 ["models"] = new JsonArray([.. models.Select(model => (JsonNode)new JsonObject { ["id"] = model.Id, ["device"] = model.Device, ["name"] = model.Name })])
             };
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path)!);
-            HexLinkIdentity.WriteUserOnly(Path, Encoding.UTF8.GetBytes(written.ToJsonString()));
+            HexLinkFiles.WriteUserOnly(Path, Encoding.UTF8.GetBytes(written.ToJsonString()));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

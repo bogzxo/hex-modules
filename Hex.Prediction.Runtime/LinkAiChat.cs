@@ -18,7 +18,7 @@ internal static class LinkAiRouter
     public static readonly Uri Api = new("http://link.ai/v1/chat/completions");
 
     /// <summary>The linked device a fingerprint names, null when it isn't linked now. Set by the scene.</summary>
-    public static Func<string, HexLinkPeer?>? Find { get; set; }
+    public static Func<string, IHexLinkAiPeer?>? Find { get; set; }
 
     /// <summary>A chat is waiting behind others of this device on that device's machine: its name and its place (2 is next). Set by the scene.</summary>
     public static Action<string, int>? Queued { get; set; }
@@ -73,7 +73,7 @@ internal sealed class LinkChatHandler : HttpMessageHandler
 
         if (!LinkAiModelId.TryParse(id, out string fingerprint, out string model))
             throw new PredictionException(PredictionStatus.NoSuchModel, $"{id} isn't a model on a linked device.");
-        HexLinkPeer? peer = LinkAiRouter.Find?.Invoke(fingerprint);
+        IHexLinkAiPeer? peer = LinkAiRouter.Find?.Invoke(fingerprint);
         if (peer is null)
             throw new PredictionException(PredictionStatus.Unreachable, "That device isn't linked now. Link it in Devices, or pick a model on this machine.");
         string device = peer.Device.Name;
@@ -201,7 +201,7 @@ internal sealed class LinkChunkStream : Stream
 {
     private static readonly TimeSpan KEEPALIVE = TimeSpan.FromSeconds(5);
 
-    private readonly HexLinkPeer peer;
+    private readonly IHexLinkAiPeer peer;
     private readonly string device;
     private readonly CancellationTokenSource source = new();
     private readonly IAsyncEnumerator<string> chunks;
@@ -211,7 +211,7 @@ internal sealed class LinkChunkStream : Stream
     private bool finished;
     private int disposed;
 
-    public LinkChunkStream(HexLinkPeer peer, HexLinkAiRequest request, string device, string model)
+    public LinkChunkStream(IHexLinkAiPeer peer, HexLinkAiRequest request, string device, string model)
     {
         this.peer = peer;
         this.device = device;

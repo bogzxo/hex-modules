@@ -171,7 +171,6 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
     private string linkData => host.LinkData;
     private string LinkNameWanted => host.LinkNameWanted;
     private HexLinkDevice? LinkDevice => host.LinkDevice;
-    private IReadOnlyList<HexLinkPeer> LinkPeers => host.LinkPeers;
     private LinkRemoteCard? LinkRemoteOf(HexAgentChat? chat) => host.LinkRemoteOf(chat);
     private bool LinkBadgesShown => host.LinkBadgesShown;
     private bool LinkFleetShown => host.LinkFleetShown;
@@ -195,9 +194,8 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
     private void OpenRemoteChat(LinkRemoteCard remote) => host.OpenRemoteChat(remote);
     private Menu LinkRemoteMenu(LinkRemoteCard remote) => host.LinkRemoteMenu(remote);
     private bool LinkStartedHereContains(string deviceId, int chatId) => host.LinkStartedHereContains(deviceId, chatId);
-    private HexLinkPeer? LinkPeerOf(string id) => host.LinkPeerOf(id);
-    private HexLinkPeer? LinkRunsOnPeer() => host.LinkRunsOnPeer();
-    private IReadOnlyList<HexLinkPeer> LinkRunsOnDevices() => host.LinkRunsOnDevices();
+    private bool HasLinkRunsOnPeer => host.HasLinkRunsOnPeer;
+    private IReadOnlyList<HexLinkDevice> LinkRunsOnDevices() => host.LinkRunsOnDevices();
     private string LinkNameOf(string id, string fallback) => host.LinkNameOf(id, fallback);
     private string? LinkAgentFolder(HexAgentChat chat) => host.LinkAgentFolder(chat);
     private bool LinkPreparePrivateAgent(HexAgentChat chat, LinkPrivateAgentStart request, Action launch)
@@ -223,8 +221,6 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
     private string LinkAgentClaimFiles(JsonObject args) => host.LinkAgentClaimFiles(args);
     private IEnumerable<string> LinkPlanOverlaps(HexAgentChat chat, HexAgentPlan plan) => host.LinkPlanOverlaps(chat, plan);
     private void MoveChatListFocus(Button from, int step, bool headOnly = false) => host.MoveChatListFocus(from, step, headOnly);
-    private void RouteLinkAgentApprovals(IReadOnlyList<HexLinkPeer> peers) => host.RouteLinkAgentApprovals(peers);
-    private void RememberLinkAgentChild(int starter, HexLinkPeer peer, string receipt, McpToolResult reply) => host.RememberLinkAgentChild(starter, peer, receipt, reply);
     private IEnumerable<McpToolResult?> LinkClaimAgentMessage(JsonObject args) => host.LinkClaimAgentMessage(args);
     private IReadOnlyList<string> McpFolders() => host.McpWorkspaceFolders();
     private Vector4? LinkBadgeColour(UIBadgeTone tone) => host.LinkBadgeColor(tone);

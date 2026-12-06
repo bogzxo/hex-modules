@@ -49,7 +49,7 @@ internal sealed partial class HexLinkTransport : IDisposable
     private const int FIRST_BYTES_MS = 3000;
 
     // How many links at once
-    private const int MOST_LINKS = HexLink.MOST;
+    private const int MOST_LINKS = HexLinkLimits.MOST;
 
     // The longest first line, the device's name is the most of it
     private const int LINE_MOST = 4096;

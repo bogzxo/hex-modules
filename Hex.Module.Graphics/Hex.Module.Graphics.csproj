@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Optional Graphics rendering module backing GraphicsRender (Svg, Math, MarkdownMath, MathSvg)
+       via Hex.Notebooks.Render (native NativeLib=Shared in Release, managed fallback in Debug). -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <OutputType>Library</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050</WarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <HexRoot Condition="'$(HexRoot)' == ''">$(MSBuildThisFileDirectory)..\..\</HexRoot>
+    <HorizonRoot Condition="'$(HorizonRoot)' == ''">$(HexRoot)horizon\</HorizonRoot>
+    <HexModulesRoot Condition="'$(HexModulesRoot)' == ''">$(MSBuildThisFileDirectory)..\</HexModulesRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hex" />
+    <InternalsVisibleTo Include="Hex.Tests" />
+  </ItemGroup>
+
+  <!-- In Debug JIT builds, build Hex.Notebooks.Render without referencing it and flow its output into
+       modules/Hex.Notebooks.Render/ so GraphicsRenderBackend's managed fallback works in Hex and Hex.Tests.
+       In Release NativeAOT builds, Hex.Notebooks.Render is published separately as a native shared DLL. -->
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+    <ProjectReference Include="$(HexModulesRoot)Hex.Notebooks.Render\Hex.Notebooks.Render.csproj" ReferenceOutputAssembly="false" Private="false" />
+  </ItemGroup>
+
+  <Target Name="IncludeDebugNotebooksModule" BeforeTargets="GetCopyToOutputDirectoryItems" Condition="'$(Configuration)' == 'Debug'">
+    <ItemGroup>
+      <_NotebooksModuleFiles Include="$(HexModulesRoot)Hex.Notebooks.Render\bin\$(Configuration)\$(TargetFramework)\**\*" />
+      <ContentWithTargetPath Include="@(_NotebooksModuleFiles)"
+                             TargetPath="modules\Hex.Notebooks.Render\%(RecursiveDir)%(Filename)%(Extension)"
+                             CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <ItemGroup>
+    <ProjectReference Include="$(HexRoot)Hex.Platform\Hex.Platform.csproj" />
+    <ProjectReference Include="$(HexRoot)Hex.Core\Hex.Core.csproj" />
+    <ProjectReference Include="$(HexRoot)Hex.Dawn\Hex.Dawn.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon\Horizon.csproj" />
+  </ItemGroup>
+
+</Project>

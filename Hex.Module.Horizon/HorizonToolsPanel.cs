@@ -1,0 +1,735 @@
+using System.Collections.Concurrent;
+using System.Numerics;
+
+using Hex.Core;
+
+using Horizon.Rendering;
+using Horizon.UI;
+using Horizon.UI.Components;
+using Horizon.UI.Drawing;
+using Horizon.UI.Skinning;
+
+namespace Hex.Dawn;
+
+/// <summary>
+/// Bottom drawer tabbed between Profiler (CPU/GPU/Memory + <c>gpuScopes</c>), Content (Textures,
+/// RenderTargets, Shaders, Buffers selectable into <see cref="HorizonInspectorPanel"/>), and live Engine Console.
+/// </summary>
+internal sealed class HorizonToolsPanel : Panel
+{
+    public enum ToolsTab { Profiler, Content, Console }
+    private enum ConsoleFilter { All, Warn, Error }
+
+    private const float METRICS_INTERVAL = 0.25f;
+    private const float CONTENT_INTERVAL = 1.0f;
+    private const int MAX_CONSOLE_LINES = 250;
+
+    private readonly HorizonSessionHost host;
+    private readonly Func<string, string> said;
+    private readonly Action wakeUi;
+
+    private readonly ToolsTabBar bar;
+    private readonly Button profilerTabBtn;
+    private readonly Button contentTabBtn;
+    private readonly Button consoleTabBtn;
+    private readonly Button refreshContentBtn;
+    private readonly TextBox consoleSearchBox;
+    private readonly Button filterAllBtn;
+    private readonly Button filterWarnBtn;
+    private readonly Button filterErrorBtn;
+    private readonly Divider consoleClearDivider;
+    private readonly Button clearConsoleBtn;
+
+    private readonly ScrollPanel profilerScroll;
+    private readonly StackPanel profilerBody;
+    private readonly Label metricsEmptyLabel;
+    private readonly Label renderLine;
+    private readonly Label simLine;
+    private readonly Label gpuLine;
+    private readonly Label memoryLine;
+    private readonly Label countsLine;
+    private readonly StackPanel scopesList;
+
+    private readonly ScrollPanel contentScroll;
+    private readonly StackPanel contentBody;
+    private readonly Label contentEmptyLabel;
+
+    private readonly ScrollPanel consoleScroll;
+    private readonly StackPanel consoleBody;
+    private readonly Label consoleEmptyLabel;
+    private readonly ConcurrentQueue<HorizonLogEntry> logQueue = new();
+    private readonly List<HorizonLogEntry> consoleEntries = [];
+
+    private HorizonMetricsSnapshot? pendingMetrics;
+    private HorizonContentSnapshot? pendingContent;
+    private ToolsTab activeTab = ToolsTab.Profiler;
+    private ConsoleFilter consoleFilter = ConsoleFilter.All;
+    private string consoleSearch = string.Empty;
+    private float pollTimer;
+    private int requestInFlight;
+    private bool consoleFullRebuildNeeded;
+
+    /// <summary>Invoked when a GPU asset in the Content tab is clicked (<c>id</c>, <c>name</c>, <c>type</c>).</summary>
+    public event Action<long, string, string>? ResourceSelected;
+
+    public HorizonToolsPanel(
+        HorizonSessionHost host,
+        Func<string, string> said,
+        Action wakeUi)
+    {
+        this.host = host;
+        this.said = said;
+        this.wakeUi = wakeUi;
+
+        Fill = UIFill.Horizontal;
+        Size = new Vector2(0.0f, 210.0f);
+        Padding = new UIEdges(6.0f, 4.0f, 6.0f, 4.0f);
+        Clip = true;
+        Visible = false;
+
+        bar = Add(new ToolsTabBar { Size = new Vector2(0.0f, 26.0f) });
+
+        profilerTabBtn = bar.Add(new Button(said("horizon.profiler_tab"))
+        {
+            Style = "button_flat",
+            Animated = false,
+            Size = new Vector2(78.0f, 24.0f),
+            OnPressed = () => SelectTab(ToolsTab.Profiler)
+        });
+
+        contentTabBtn = bar.Add(new Button(said("horizon.content_tab"))
+        {
+            Style = "button_flat",
+            Animated = false,
+            Size = new Vector2(78.0f, 24.0f),
+            OnPressed = () => SelectTab(ToolsTab.Content)
+        });
+
+        consoleTabBtn = bar.Add(new Button(said("horizon.console_tab"))
+        {
+            Style = "button_flat",
+            Animated = false,
+            Size = new Vector2(78.0f, 24.0f),
+            OnPressed = () => SelectTab(ToolsTab.Console)
+        });
+
+        // Tab buttons sit left, filter/clear/refresh actions sit right via ToolsTabBar.Arrange.
+
+        refreshContentBtn = bar.Add(new Button
+        {
+            Icon = "refresh",
+            Style = "button_flat",
+            Tone = UITone.Info,
+            Animated = false,
+            Tooltip = said("horizon.refresh"),
+            Size = new Vector2(24.0f, 24.0f),
+            Visible = false,
+            OnPressed = () => pollTimer = 0.0f
+        });
+
+        filterAllBtn = bar.Add(new Button(said("horizon.filter_all"))
+        {
+            Style = "button_flat",
+            Tone = UITone.Accent,
+            Animated = false,
+            Size = new Vector2(44.0f, 24.0f),
+            Visible = false,
+            OnPressed = () => SetConsoleFilter(ConsoleFilter.All)
+        });
+
+        filterWarnBtn = bar.Add(new Button("Warn+")
+        {
+            Style = "button_flat",
+            Tone = UITone.Warning,
+            Tooltip = "Show warnings and errors",
+            Animated = false,
+            Size = new Vector2(58.0f, 24.0f),
+            Visible = false,
+            OnPressed = () => SetConsoleFilter(ConsoleFilter.Warn)
+        });
+
+        filterErrorBtn = bar.Add(new Button(said("horizon.filter_error"))
+        {
+            Style = "button_flat",
+            Tone = UITone.Danger,
+            Tooltip = "Show errors only",
+            Animated = false,
+            Size = new Vector2(54.0f, 24.0f),
+            Visible = false,
+            OnPressed = () => SetConsoleFilter(ConsoleFilter.Error)
+        });
+
+        consoleClearDivider = bar.Add(new Divider
+        {
+            Size = new Vector2(1.0f, 16.0f),
+            Visible = false
+        });
+
+        clearConsoleBtn = bar.Add(new Button(said("horizon.clear"))
+        {
+            Icon = "trash",
+            Style = "button_flat",
+            Tone = UITone.Danger,
+            Tooltip = "Clear console logs",
+            Animated = false,
+            Size = new Vector2(64.0f, 24.0f),
+            Visible = false,
+            OnPressed = ClearConsole
+        });
+
+        consoleSearchBox = bar.Add(new TextBox
+        {
+            Placeholder = "Search console…",
+            Size = new Vector2(150.0f, 24.0f),
+            Visible = false,
+            OnChanged = txt =>
+            {
+                consoleSearch = txt.Trim();
+                RebuildConsole();
+            }
+        });
+
+        // 1. Profiler Page
+        profilerScroll = Add(new ScrollPanel { Fill = UIFill.Both });
+        profilerBody = profilerScroll.Add(new StackPanel
+        {
+            Direction = UIDirection.Vertical,
+            Fill = UIFill.Horizontal,
+            Spacing = 3.0f,
+            Padding = new UIEdges(4.0f, 2.0f, 8.0f, 4.0f)
+        });
+        metricsEmptyLabel = profilerBody.Add(new Label
+        {
+            Fill = UIFill.Horizontal,
+            Align = Origin.Left,
+            TextScale = 0.125f,
+            Dim = true,
+            Text = said("horizon.no_metrics"),
+            Size = new Vector2(0.0f, 20.0f)
+        });
+        renderLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        simLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        gpuLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        memoryLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        countsLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Dim = true, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        scopesList = profilerBody.Add(new StackPanel
+        {
+            Direction = UIDirection.Vertical,
+            Fill = UIFill.Horizontal,
+            Spacing = 1.0f,
+            Visible = false
+        });
+
+        // 2. Content Page
+        contentScroll = Add(new ScrollPanel { Fill = UIFill.Both, Visible = false });
+        contentBody = contentScroll.Add(new StackPanel
+        {
+            Direction = UIDirection.Vertical,
+            Fill = UIFill.Horizontal,
+            Spacing = 2.0f,
+            Padding = new UIEdges(4.0f, 2.0f, 8.0f, 4.0f)
+        });
+        contentEmptyLabel = contentBody.Add(new Label
+        {
+            Fill = UIFill.Horizontal,
+            Align = Origin.Left,
+            TextScale = 0.125f,
+            Dim = true,
+            Text = said("horizon.no_content"),
+            Size = new Vector2(0.0f, 20.0f)
+        });
+
+        // 3. Console Page
+        consoleScroll = Add(new ScrollPanel { Fill = UIFill.Both, Visible = false, StickToEnd = true });
+        consoleBody = consoleScroll.Add(new StackPanel
+        {
+            Direction = UIDirection.Vertical,
+            Fill = UIFill.Horizontal,
+            Spacing = 1.0f,
+            Padding = new UIEdges(4.0f, 2.0f, 8.0f, 4.0f)
+        });
+        consoleEmptyLabel = consoleBody.Add(new Label
+        {
+            Fill = UIFill.Horizontal,
+            Align = Origin.Left,
+            TextScale = 0.125f,
+            Dim = true,
+            Text = "No log entries yet.",
+            Size = new Vector2(0.0f, 20.0f)
+        });
+
+        bar.Configure(
+            [profilerTabBtn, contentTabBtn, consoleTabBtn],
+            [clearConsoleBtn, consoleClearDivider, filterErrorBtn, filterWarnBtn, filterAllBtn, consoleSearchBox, refreshContentBtn]);
+        foreach (HorizonLogEntry existing in host.SnapshotLogs())
+        {
+            consoleEntries.Add(existing);
+            if (consoleEntries.Count > MAX_CONSOLE_LINES)
+                consoleEntries.RemoveAt(0);
+        }
+        host.LogAdded += OnHostLogAdded;
+        SelectTab(ToolsTab.Profiler);
+    }
+
+    protected override Vector2 Measure(UISkin skin) => new Vector2(300.0f, 210.0f);
+
+    protected override void Arrange(UIRect content)
+    {
+        const float gap = 2.0f;
+        float top = content.Max.Y;
+
+        float barH = MathF.Min(26.0f, MathF.Max(0.0f, top - content.Min.Y));
+        bar.ArrangeTree(new UIRect(new Vector2(content.Min.X, top - barH), new Vector2(content.Max.X, top)));
+        top = MathF.Max(content.Min.Y, top - barH - gap);
+
+        var bodyRect = new UIRect(content.Min, new Vector2(content.Max.X, top));
+        profilerScroll.ArrangeTree(bodyRect);
+        contentScroll.ArrangeTree(bodyRect);
+        consoleScroll.ArrangeTree(bodyRect);
+    }
+
+    protected override void Paint(UIDrawList list)
+    {
+        list.Rect(Bounds, HorizonViewportView.PanelFillColor(list.Skin));
+        list.Rect(new UIRect(new Vector2(Bounds.Min.X, Bounds.Max.Y - 1.0f), Bounds.Max), HorizonViewportView.DividerLineColor(list.Skin));
+    }
+
+    public void UpdatePanel(float dt)
+    {
+        if (!logQueue.IsEmpty)
+        {
+            int trimmed = 0;
+            var added = new List<HorizonLogEntry>();
+            while (logQueue.TryDequeue(out HorizonLogEntry entry))
+            {
+                consoleEntries.Add(entry);
+                added.Add(entry);
+                if (consoleEntries.Count > MAX_CONSOLE_LINES)
+                {
+                    consoleEntries.RemoveAt(0);
+                    trimmed++;
+                }
+            }
+
+            if (activeTab == ToolsTab.Console && !consoleFullRebuildNeeded && trimmed == 0)
+            {
+                AppendConsoleEntries(added);
+            }
+            else
+            {
+                consoleFullRebuildNeeded = true;
+            }
+        }
+
+        if (!Visible || !IsShownInHierarchy)
+            return;
+
+        if (Volatile.Read(ref pendingMetrics) is { } metrics)
+        {
+            pendingMetrics = null;
+            ApplyMetrics(metrics);
+        }
+
+        if (Volatile.Read(ref pendingContent) is { } content)
+        {
+            pendingContent = null;
+            ApplyContent(content);
+        }
+
+        if (activeTab == ToolsTab.Console && consoleFullRebuildNeeded)
+        {
+            consoleFullRebuildNeeded = false;
+            RebuildConsole();
+        }
+
+        if (host.Bridge is not { IsConnected: true } bridge)
+            return;
+
+        if (activeTab is ToolsTab.Profiler or ToolsTab.Content)
+        {
+            pollTimer -= dt;
+            if (pollTimer <= 0.0f)
+            {
+                pollTimer = activeTab == ToolsTab.Profiler ? METRICS_INTERVAL : CONTENT_INTERVAL;
+                PollActiveTabAsync(bridge, activeTab);
+            }
+        }
+    }
+
+    public void ClearSessionState()
+    {
+        pendingMetrics = null;
+        pendingContent = null;
+        metricsEmptyLabel.Visible = true;
+        renderLine.Visible = simLine.Visible = gpuLine.Visible = memoryLine.Visible = countsLine.Visible = scopesList.Visible = false;
+        ClearChildren(contentBody);
+        contentBody.Add(contentEmptyLabel);
+        contentEmptyLabel.Visible = true;
+    }
+
+    public void OpenConsoleTab()
+    {
+        SelectTab(ToolsTab.Console);
+        consoleScroll.ScrollToEnd();
+    }
+
+    private void SelectTab(ToolsTab tab)
+    {
+        activeTab = tab;
+        profilerTabBtn.Selected = tab == ToolsTab.Profiler;
+        contentTabBtn.Selected = tab == ToolsTab.Content;
+        consoleTabBtn.Selected = tab == ToolsTab.Console;
+
+        profilerScroll.Visible = tab == ToolsTab.Profiler;
+        contentScroll.Visible = tab == ToolsTab.Content;
+        consoleScroll.Visible = tab == ToolsTab.Console;
+
+        refreshContentBtn.Visible = tab == ToolsTab.Content;
+        bool isConsole = tab == ToolsTab.Console;
+        consoleSearchBox.Visible = isConsole;
+        filterAllBtn.Visible = isConsole;
+        filterWarnBtn.Visible = isConsole;
+        filterErrorBtn.Visible = isConsole;
+        consoleClearDivider.Visible = isConsole;
+        clearConsoleBtn.Visible = isConsole;
+
+        if (isConsole)
+        {
+            consoleFullRebuildNeeded = false;
+            SetConsoleFilter(consoleFilter);
+        }
+        else
+        {
+            pollTimer = 0.0f;
+        }
+    }
+
+    private void SetConsoleFilter(ConsoleFilter filter)
+    {
+        consoleFilter = filter;
+        filterAllBtn.Selected = filter == ConsoleFilter.All;
+        filterWarnBtn.Selected = filter == ConsoleFilter.Warn;
+        filterErrorBtn.Selected = filter == ConsoleFilter.Error;
+        RebuildConsole();
+    }
+
+    private void ClearConsole()
+    {
+        while (logQueue.TryDequeue(out _)) { }
+        consoleEntries.Clear();
+        consoleFullRebuildNeeded = false;
+        RebuildConsole();
+    }
+
+    private void OnHostLogAdded(HorizonLogEntry entry)
+    {
+        logQueue.Enqueue(entry);
+        if (Visible && activeTab == ToolsTab.Console)
+            wakeUi();
+    }
+
+    private void PollActiveTabAsync(HorizonBridgeServer bridge, ToolsTab tab)
+    {
+        if (Interlocked.CompareExchange(ref requestInFlight, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (tab == ToolsTab.Profiler)
+                {
+                    HorizonMetricsSnapshot metrics = await bridge.RequestMetricsAsync().ConfigureAwait(false);
+                    Volatile.Write(ref pendingMetrics, metrics);
+                }
+                else if (tab == ToolsTab.Content)
+                {
+                    HorizonContentSnapshot content = await bridge.RequestContentAsync().ConfigureAwait(false);
+                    Volatile.Write(ref pendingContent, content);
+                }
+                wakeUi();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref requestInFlight, 0);
+            }
+        });
+    }
+
+    private void ApplyMetrics(HorizonMetricsSnapshot m)
+    {
+        metricsEmptyLabel.Visible = false;
+        renderLine.Visible = simLine.Visible = gpuLine.Visible = memoryLine.Visible = countsLine.Visible = true;
+
+        renderLine.Text = $"Render {m.RenderFps:F1} FPS ({m.RenderCpuMs:F2} ms CPU)";
+        simLine.Text = $"Sim {m.SimRate:F1}/{m.SimTargetRate:F0} Hz ({m.SimCpuMs:F2} ms · Logic {m.LogicCpuMs:F2} ms · Physics {m.PhysicsCpuMs:F2} ms)";
+        gpuLine.Text = $"GPU {m.GpuFrameMs:F2} ms · {m.DrawCalls} draws · {m.Instances} inst · {m.Dispatches} disp";
+        double gpuMb = m.MemoryInUseBytes / (1024.0 * 1024.0);
+        double gcMb = m.GcHeapBytes / (1024.0 * 1024.0);
+        memoryLine.Text = $"GPU Mem {gpuMb:F1} MB ({m.MemoryBlocks} blocks) · GC {gcMb:F1} MB";
+        countsLine.Text = $"Textures {m.Textures} · Targets {m.RenderTargets} · Shaders {m.Shaders} · Buffers {m.Buffers} · Pipelines {m.Pipelines}";
+
+        ClearChildren(scopesList);
+        scopesList.Visible = m.GpuScopes.Count > 0;
+        if (m.GpuScopes.Count > 0)
+        {
+            scopesList.Add(new Label
+            {
+                Fill = UIFill.Horizontal,
+                Align = Origin.Left,
+                TextScale = 0.12f,
+                Bold = true,
+                Text = said("horizon.gpu_passes"),
+                Size = new Vector2(0.0f, 18.0f)
+            });
+
+            for (int i = 0; i < m.GpuScopes.Count; i++)
+            {
+                HorizonGpuScopeMetric scope = m.GpuScopes[i];
+                string indent = new(' ', Math.Clamp(scope.Depth, 0, 8) * 2);
+                scopesList.Add(new Label
+                {
+                    Fill = UIFill.Horizontal,
+                    Align = Origin.Left,
+                    TextScale = 0.115f,
+                    Dim = true,
+                    Text = $"{indent}{scope.Name}: {scope.Ms:F3} ms",
+                    Size = new Vector2(0.0f, 16.0f)
+                });
+            }
+        }
+    }
+
+    private void ApplyContent(HorizonContentSnapshot content)
+    {
+        ClearChildren(contentBody);
+        int total = content.Textures.Count + content.RenderTargets.Count + content.Shaders.Count + content.Buffers.Count;
+        if (total == 0)
+        {
+            contentBody.Add(contentEmptyLabel);
+            contentEmptyLabel.Visible = true;
+            return;
+        }
+        contentEmptyLabel.Visible = false;
+
+        for (int i = 0; i < content.Textures.Count; i++)
+        {
+            HorizonContentTexture tex = content.Textures[i];
+            AddContentRow(
+                tex.Id,
+                string.IsNullOrEmpty(tex.Name) ? $"Texture #{tex.Id}" : tex.Name,
+                "Texture",
+                $"{tex.Width}×{tex.Height} · {tex.Format} · {(tex.Valid ? "valid" : "invalid")}");
+        }
+
+        for (int i = 0; i < content.RenderTargets.Count; i++)
+        {
+            HorizonContentRenderTarget rt = content.RenderTargets[i];
+            AddContentRow(
+                rt.Id,
+                string.IsNullOrEmpty(rt.Name) ? $"RenderTarget #{rt.Id}" : rt.Name,
+                "RenderTarget",
+                $"{rt.Width}×{rt.Height} · {rt.Format} · {rt.Attachments} att");
+        }
+
+        for (int i = 0; i < content.Shaders.Count; i++)
+        {
+            HorizonContentShader sh = content.Shaders[i];
+            AddContentRow(
+                sh.Id,
+                string.IsNullOrEmpty(sh.Name) ? $"Shader #{sh.Id}" : sh.Name,
+                "Shader",
+                $"gen {sh.Generation} · {(sh.IsCompute ? "compute" : "graphics")} · {(sh.Valid ? "valid" : "error")}");
+        }
+
+        for (int i = 0; i < content.Buffers.Count; i++)
+        {
+            HorizonContentBuffer buf = content.Buffers[i];
+            AddContentRow(
+                buf.Id,
+                string.IsNullOrEmpty(buf.Name) ? $"Buffer #{buf.Id}" : buf.Name,
+                "Buffer",
+                $"{buf.Usage} · {buf.SizeBytes}/{buf.CapacityBytes} B");
+        }
+    }
+
+    private void AddContentRow(long id, string name, string kind, string detail)
+    {
+        contentBody.Add(new Button($"{kind}: {name}   [{detail}]")
+        {
+            Style = "button_flat",
+            Animated = false,
+            Align = Origin.Left,
+            LabelScale = 0.12f,
+            Fill = UIFill.Horizontal,
+            Size = new Vector2(0.0f, 22.0f),
+            OnPressed = () => ResourceSelected?.Invoke(id, name, kind)
+        });
+    }
+
+    private void AppendConsoleEntries(List<HorizonLogEntry> entries)
+    {
+        bool addedAny = false;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (TryBuildConsoleLabel(entries[i]) is { } row)
+            {
+                if (consoleEmptyLabel.Parent is not null)
+                    consoleBody.Remove(consoleEmptyLabel);
+                consoleBody.Add(row);
+                addedAny = true;
+            }
+        }
+        if (addedAny)
+            wakeUi();
+    }
+
+    private void RebuildConsole()
+    {
+        ClearChildren(consoleBody);
+        int shown = 0;
+        for (int i = 0; i < consoleEntries.Count; i++)
+        {
+            if (TryBuildConsoleLabel(consoleEntries[i]) is { } row)
+            {
+                consoleBody.Add(row);
+                shown++;
+            }
+        }
+        if (shown == 0)
+        {
+            consoleEmptyLabel.Text = consoleEntries.Count > 0
+                ? "No matching log entries."
+                : "No log entries yet.";
+            consoleBody.Add(consoleEmptyLabel);
+        }
+    }
+
+    private Label? TryBuildConsoleLabel(HorizonLogEntry entry)
+    {
+        bool isSep = entry.Level.Equals("separator", StringComparison.OrdinalIgnoreCase);
+        bool isErr = entry.Level.Equals("error", StringComparison.OrdinalIgnoreCase);
+        bool isWarn = entry.Level.Equals("warn", StringComparison.OrdinalIgnoreCase)
+            || entry.Level.Equals("warning", StringComparison.OrdinalIgnoreCase);
+
+        if (isSep && (consoleFilter != ConsoleFilter.All || consoleSearch.Length > 0))
+            return null;
+        if (consoleFilter == ConsoleFilter.Error && !isErr)
+            return null;
+        if (consoleFilter == ConsoleFilter.Warn && !isErr && !isWarn)
+            return null;
+        if (consoleSearch.Length > 0
+            && !entry.Message.Contains(consoleSearch, StringComparison.OrdinalIgnoreCase)
+            && !entry.Level.Contains(consoleSearch, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        UISkin? skin = Module?.Compositor.Skin;
+        string stamp = entry.Timestamp.ToString("HH:mm:ss");
+        string text;
+        Vector4? color = null;
+        bool dim = false;
+
+        if (isSep)
+        {
+            text = $"[{stamp}] {entry.Message}";
+            if (skin is not null)
+                color = skin.InfoColor with { W = 0.75f };
+            else
+                dim = true;
+        }
+        else if (isErr || isWarn)
+        {
+            Vector4 badgeColor = isErr
+                ? (skin?.ErrorColor ?? new Vector4(1.0f, 0.48f, 0.50f, 1.0f))
+                : (skin?.WarningColor ?? new Vector4(1.0f, 0.80f, 0.34f, 1.0f));
+            Vector4 textColor = skin?.TextColor ?? new Vector4(0.92f, 0.94f, 0.97f, 1.0f);
+            Vector4 stampColor = skin is not null
+                ? Vector4.Lerp(skin.DimTextColor, skin.TextColor, 0.35f)
+                : new Vector4(0.70f, 0.73f, 0.78f, 1.0f);
+            text = $"[color:{HexColour(stampColor)}][{stamp}][/color] [color:{HexColour(badgeColor)}][{entry.Level}][/color] [color:{HexColour(textColor)}]{UIRichText.Literal(entry.Message)}[/color]";
+        }
+        else
+        {
+            text = $"[{stamp}] [{entry.Level}] {entry.Message}";
+            color = skin is not null ? skin.TextColor : null;
+        }
+
+        return new Label
+        {
+            Fill = UIFill.Horizontal,
+            Align = Origin.Left,
+            TextScale = 0.12f,
+            Color = color,
+            Dim = dim,
+            Text = text,
+            Size = new Vector2(0.0f, 17.0f)
+        };
+    }
+
+    private static string HexColour(Vector4 c) =>
+        $"#{(int)(Math.Clamp(c.X, 0.0f, 1.0f) * 255.0f):x2}{(int)(Math.Clamp(c.Y, 0.0f, 1.0f) * 255.0f):x2}{(int)(Math.Clamp(c.Z, 0.0f, 1.0f) * 255.0f):x2}";
+
+    public void Unhook() => host.LogAdded -= OnHostLogAdded;
+
+    private static void ClearChildren(UIComponent container)
+    {
+        while (container.Children.Count > 0)
+            container.Remove(container.Children[^1]);
+    }
+
+    private sealed class ToolsTabBar : Panel
+    {
+        private UIComponent[] leftButtons = [];
+        private UIComponent[] rightButtons = [];
+
+        public void Configure(UIComponent[] left, UIComponent[] right)
+        {
+            leftButtons = left;
+            rightButtons = right;
+        }
+
+        protected override Vector2 Measure(UISkin skin) => new(300.0f, 26.0f);
+
+        protected override void Arrange(UIRect content)
+        {
+            const float gap = 4.0f;
+            float leftCursor = content.Min.X;
+            float rightCursor = content.Max.X;
+
+            for (int i = 0; i < leftButtons.Length; i++)
+            {
+                UIComponent btn = leftButtons[i];
+                if (!btn.Visible)
+                {
+                    btn.ArrangeTree(default);
+                    continue;
+                }
+                float w = btn.DesiredSize.X > 0.0f ? btn.DesiredSize.X : btn.Size.X;
+                float h = btn.DesiredSize.Y > 0.0f ? MathF.Min(btn.DesiredSize.Y, content.Height) : content.Height;
+                btn.ArrangeTree(UIRect.FromCenter(new Vector2(leftCursor + w * 0.5f, content.Center.Y), new Vector2(w, h)));
+                leftCursor += w + gap;
+            }
+
+            for (int i = 0; i < rightButtons.Length; i++)
+            {
+                UIComponent btn = rightButtons[i];
+                if (!btn.Visible)
+                {
+                    btn.ArrangeTree(default);
+                    continue;
+                }
+                float w = btn.DesiredSize.X > 0.0f ? btn.DesiredSize.X : btn.Size.X;
+                float h = btn.DesiredSize.Y > 0.0f ? MathF.Min(btn.DesiredSize.Y, content.Height) : content.Height;
+                float clampedW = MathF.Min(w, MathF.Max(0.0f, rightCursor - leftCursor));
+                rightCursor -= clampedW;
+                btn.ArrangeTree(UIRect.FromCenter(new Vector2(rightCursor + clampedW * 0.5f, content.Center.Y), new Vector2(clampedW, h)));
+                rightCursor -= gap;
+            }
+        }
+    }
+}

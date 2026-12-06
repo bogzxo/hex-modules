@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050</WarningsAsErrors>
+    <HexRoot Condition="'$(HexRoot)' == ''">$(MSBuildThisFileDirectory)..\..\</HexRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="Horizon.Core.Platform" />
+    <ProjectReference Include="$(HexRoot)Hex.Core\Hex.Core.csproj" />
+    <InternalsVisibleTo Include="Hex.Dawn" />
+    <InternalsVisibleTo Include="Hex.Shell" />
+    <InternalsVisibleTo Include="Hex.Tests" />
+  </ItemGroup>
+</Project>

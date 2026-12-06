@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Hex Photos, the picture viewer, a library the Hex program starts with a picture (Hex/Program.cs). Hex.Core and
+       Hex.Shell only, never Dawn: a picture opened from Explorer loads nothing of the editor -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <OutputType>Library</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- Where the engine is, its submodule unless a workspace said otherwise (the Directory.Build.props over bogzxo/horizon) -->
+    <HexRoot Condition="'$(HexRoot)' == ''">$(MSBuildThisFileDirectory)..\..\</HexRoot>
+    <HorizonRoot Condition="'$(HorizonRoot)' == ''">$(HexRoot)horizon\</HorizonRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hex" />
+    <InternalsVisibleTo Include="Hex.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(HexRoot)Hex.Core\Hex.Core.csproj" />
+    <ProjectReference Include="$(HexRoot)Hex.Shell\Hex.Shell.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon\Horizon.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon.UI\Horizon.UI.csproj" />
+    <ProjectReference Include="$(HorizonRoot)Horizon.Terminal\Horizon.Terminal.csproj" />
+  </ItemGroup>
+
+</Project>

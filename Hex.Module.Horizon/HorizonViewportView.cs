@@ -1620,10 +1620,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
     internal static (Vector4 CardFill, Vector4 CardBorder) CrashCardColors(UISkin skin)
     {
-        Vector4 fill = skin.PanelColor.W > 0.05f
-            ? skin.PanelColor with { W = 0.96f }
-            : skin.Palette.Raised with { W = 0.96f };
-        return (fill, skin.ErrorColor);
+        UISurfaceRecipe raised = skin.Tokens.ResolveSurface(UISurfaceRole.Raised);
+        Vector4 fill = raised.Fill.W > 0.05f
+            ? raised.Fill with { W = 0.96f }
+            : (skin.PanelColor.W > 0.05f ? skin.PanelColor with { W = 0.96f } : skin.Palette.Raised with { W = 0.96f });
+        return (fill, skin.Tokens.ResolveInk(UIInkRole.Danger));
     }
 
     internal static string ViewportInputHintText(bool focused) =>
@@ -1682,12 +1683,20 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         private bool wasFocused;
         private bool pressedForEditorPicking;
         private bool isCrashedState;
+        private bool wasCompactCrashBanner;
         private HorizonGizmoHandle draggingHandle = HorizonGizmoHandle.None;
         private HorizonGizmoStateResult? dragStartState;
         private Vector2 dragStartUi;
         private Vector2 dragCenterUi;
 
         public bool IsDraggingGizmo => draggingHandle != HorizonGizmoHandle.None;
+        internal StackPanel CenterStack => centerStack;
+        internal Label EmptyTitleLabel => emptyTitle;
+        internal Label EmptyBodyLabel => emptyBody;
+        internal StackPanel CrashActionsRow => crashActionsRow;
+        internal Button RestartOnCrashButton => restartOnCrashButton;
+        internal Button OpenConsoleOnCrashButton => openConsoleOnCrashButton;
+        internal UIRect CrashCardBounds => ComputeCrashCardBounds(Bounds);
 
         public HorizonViewportSurface(HorizonViewportView owner, Func<string, string> said)
         {
@@ -1759,14 +1768,186 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         protected override bool KeepsTab => true;
         protected override bool ClipsChildren => true;
 
-        protected override long PaintVersion => HashCode.Combine(textureRevision, currentDrawRect.Min, currentDrawRect.Max, IsFocused, isCrashedState, owner.host.State);
+        protected override long PaintVersion => HashCode.Combine(textureRevision, currentDrawRect.Min, currentDrawRect.Max, IsFocused, isCrashedState, wasCompactCrashBanner, owner.host.State);
 
         protected override void Arrange(UIRect content)
         {
-            float stackW = MathF.Min(560.0f, MathF.Max(220.0f, content.Width - 64.0f));
+            if (content.IsEmpty)
+            {
+                wasCompactCrashBanner = false;
+                base.Arrange(content);
+                return;
+            }
+
+            if (isCrashedState && content.Height < 120.0f)
+            {
+                wasCompactCrashBanner = true;
+                ArrangeCompactCrashBanner(content);
+                return;
+            }
+
+            wasCompactCrashBanner = false;
+            float padX = MathF.Min(12.0f, MathF.Max(4.0f, content.Width * 0.04f));
+            float padY = MathF.Min(12.0f, MathF.Max(4.0f, content.Height * 0.04f));
+            UIRect safe = content.Shrink(new UIEdges(padX, padY));
+            float stackW = MathF.Min(560.0f, MathF.Max(140.0f, safe.Width - 16.0f));
             centerStack.Size = new Vector2(stackW, 0.0f);
-            emptyBody.Size = new Vector2(MathF.Max(180.0f, stackW - 40.0f), 0.0f);
+
+            if (isCrashedState)
+            {
+                emptyTitle.Align = Origin.Center;
+                emptyTitle.TextScale = 0.22f;
+                emptyTitle.Size = new Vector2(0.0f, 28.0f);
+                emptyTitle.Visible = true;
+                emptyBody.Visible = true;
+                crashActionsRow.Visible = true;
+                restartOnCrashButton.Visible = true;
+                openConsoleOnCrashButton.Visible = true;
+
+                if (stackW < 280.0f)
+                {
+                    float btnW = MathF.Min(200.0f, stackW);
+                    crashActionsRow.Direction = UIDirection.Vertical;
+                    crashActionsRow.Spacing = 6.0f;
+                    restartOnCrashButton.Size = new Vector2(btnW, 28.0f);
+                    openConsoleOnCrashButton.Size = new Vector2(btnW, 28.0f);
+                    crashActionsRow.Size = new Vector2(btnW, 62.0f);
+                }
+                else
+                {
+                    float gap = 8.0f;
+                    float restartW = MathF.Min(124.0f, (stackW - gap) * 0.48f);
+                    float consoleW = MathF.Min(136.0f, (stackW - gap) * 0.52f);
+                    crashActionsRow.Direction = UIDirection.Horizontal;
+                    crashActionsRow.Spacing = gap;
+                    restartOnCrashButton.Size = new Vector2(restartW, 28.0f);
+                    openConsoleOnCrashButton.Size = new Vector2(consoleW, 28.0f);
+                    crashActionsRow.Size = new Vector2(restartW + gap + consoleW, 28.0f);
+                }
+
+                emptyBody.Size = new Vector2(MathF.Max(120.0f, stackW - 24.0f), 0.0f);
+                base.Arrange(content);
+
+                // If the wrapped crash details exceed available height, trim body before clamping so buttons stay visible.
+                if (centerStack.Bounds.Height > safe.Height)
+                {
+                    float fixedH = emptyTitle.Bounds.Height + crashActionsRow.Bounds.Height + centerStack.Spacing * 2.0f;
+                    float availBodyH = safe.Height - fixedH;
+                    if (availBodyH < 18.0f)
+                    {
+                        emptyBody.Visible = false;
+                        emptyBody.Size = new Vector2(emptyBody.Size.X, 0.0f);
+                    }
+                    else
+                    {
+                        emptyBody.Size = new Vector2(emptyBody.Size.X, availBodyH);
+                    }
+                    base.Arrange(content);
+                }
+
+                ClampCenterStackInside(safe);
+                return;
+            }
+
+            emptyTitle.Align = Origin.Center;
+            emptyTitle.TextScale = 0.22f;
+            emptyTitle.Size = new Vector2(0.0f, 28.0f);
+            emptyBody.Size = new Vector2(MathF.Max(120.0f, stackW - 40.0f), 0.0f);
             base.Arrange(content);
+            ClampCenterStackInside(safe);
+        }
+
+        private void ArrangeCompactCrashBanner(UIRect content)
+        {
+            float padX = MathF.Min(8.0f, MathF.Max(2.0f, content.Width * 0.03f));
+            float padY = MathF.Min(4.0f, MathF.Max(1.0f, content.Height * 0.08f));
+            UIRect safe = content.Shrink(new UIEdges(padX, padY));
+            if (safe.IsEmpty)
+                safe = content;
+
+            emptyTitle.Visible = true;
+            emptyTitle.Align = Origin.Left;
+            emptyTitle.TextScale = safe.Height < 44.0f ? 0.145f : 0.17f;
+            emptyBody.Visible = false;
+            crashActionsRow.Visible = true;
+            crashActionsRow.Direction = UIDirection.Horizontal;
+            restartOnCrashButton.Visible = true;
+            openConsoleOnCrashButton.Visible = true;
+
+            float availW = safe.Width;
+            float gap = availW < 180.0f ? 3.0f : 6.0f;
+            float titleW = MathF.Min(MathF.Max(42.0f, availW * 0.25f), MathF.Max(0.0f, availW - 2.0f * gap - 96.0f));
+            float buttonsBudget = MathF.Max(0.0f, availW - titleW - 2.0f * gap);
+            float restartW = MathF.Min(116.0f, buttonsBudget * 0.46f);
+            float consoleW = MathF.Min(132.0f, MathF.Max(0.0f, buttonsBudget - restartW));
+            float rowH = Math.Clamp(safe.Height - 2.0f, 16.0f, 26.0f);
+
+            emptyTitle.Size = new Vector2(titleW, rowH);
+            restartOnCrashButton.Size = new Vector2(restartW, rowH);
+            openConsoleOnCrashButton.Size = new Vector2(consoleW, rowH);
+            crashActionsRow.Spacing = gap;
+            crashActionsRow.Size = new Vector2(restartW + gap + consoleW, rowH);
+            centerStack.Size = safe.Size;
+
+            base.Arrange(safe);
+
+            float cy = safe.Center.Y;
+            float x = safe.Min.X;
+            float halfH = rowH * 0.5f;
+            var titleRect = new UIRect(new Vector2(x, cy - halfH), new Vector2(x + titleW, cy + halfH));
+            x += titleW + gap;
+            var restartRect = new UIRect(new Vector2(x, cy - halfH), new Vector2(x + restartW, cy + halfH));
+            x += restartW + gap;
+            var consoleRect = new UIRect(new Vector2(x, cy - halfH), new Vector2(MathF.Min(safe.Max.X, x + consoleW), cy + halfH));
+            var actionsRect = new UIRect(restartRect.Min, consoleRect.Max);
+
+            centerStack.ArrangeTree(safe);
+            emptyTitle.ArrangeTree(titleRect);
+            emptyBody.ArrangeTree(default);
+            crashActionsRow.ArrangeTree(actionsRect);
+            restartOnCrashButton.ArrangeTree(restartRect);
+            openConsoleOnCrashButton.ArrangeTree(consoleRect);
+        }
+
+        private void ClampCenterStackInside(UIRect safe)
+        {
+            UIRect cb = centerStack.Bounds;
+            if (cb.IsEmpty)
+                return;
+            if (cb.Min.X >= safe.Min.X && cb.Max.X <= safe.Max.X && cb.Min.Y >= safe.Min.Y && cb.Max.Y <= safe.Max.Y)
+                return;
+
+            float w = MathF.Min(cb.Width, safe.Width);
+            float h = MathF.Min(cb.Height, safe.Height);
+            float cx = Math.Clamp(cb.Center.X, safe.Min.X + w * 0.5f, safe.Max.X - w * 0.5f);
+            float cy = Math.Clamp(cb.Center.Y, safe.Min.Y + h * 0.5f, safe.Max.Y - h * 0.5f);
+            centerStack.ArrangeTree(UIRect.FromCenter(new Vector2(cx, cy), new Vector2(w, h)));
+        }
+
+        internal UIRect ComputeCrashCardBounds(UIRect viewportBounds)
+        {
+            if (viewportBounds.IsEmpty || centerStack.Bounds.IsEmpty)
+                return default;
+
+            float padX = wasCompactCrashBanner ? 3.0f : 6.0f;
+            float padY = wasCompactCrashBanner ? 2.0f : 6.0f;
+            UIRect safe = viewportBounds.Shrink(new UIEdges(
+                MathF.Min(padX, viewportBounds.Width * 0.05f),
+                MathF.Min(padY, viewportBounds.Height * 0.05f)));
+            if (safe.IsEmpty)
+                safe = viewportBounds;
+
+            UIRect cb = centerStack.Bounds;
+            if (wasCompactCrashBanner)
+                return safe;
+
+            float maxCardW = MathF.Min(560.0f, safe.Width);
+            float cardW = MathF.Min(maxCardW, cb.Width + 56.0f);
+            float minX = Math.Clamp(cb.Center.X - cardW * 0.5f, safe.Min.X, safe.Max.X - cardW);
+            float maxX = MathF.Min(safe.Max.X, minX + cardW);
+            float minY = MathF.Max(safe.Min.Y, cb.Min.Y - 20.0f);
+            float maxY = MathF.Min(safe.Max.Y, cb.Max.Y + 20.0f);
+            return new UIRect(new Vector2(minX, minY), new Vector2(maxX, maxY));
         }
 
         public void OnTextureUpdated() => Interlocked.Increment(ref textureRevision);
@@ -1778,7 +1959,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             isCrashedState = state == HorizonSessionState.Crashed;
             bool showPlaceholder = !hasTexture || isCrashedState;
             emptyTitle.Visible = showPlaceholder;
-            emptyBody.Visible = showPlaceholder;
+            emptyBody.Visible = showPlaceholder && !(isCrashedState && Bounds.Height is > 0.0f and < 120.0f);
             crashActionsRow.Visible = isCrashedState;
             restartOnCrashButton.Visible = isCrashedState;
             openConsoleOnCrashButton.Visible = isCrashedState;
@@ -1788,11 +1969,15 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             if (isCrashedState)
             {
                 emptyTitle.Color = null;
+                emptyTitle.InkRole = UIInkRole.Primary;
                 emptyBody.Color = null;
-                emptyBody.Dim = true;
+                emptyBody.InkRole = UIInkRole.Secondary;
+                emptyBody.Dim = false;
             }
             else
             {
+                emptyTitle.InkRole = UIInkRole.Default;
+                emptyBody.InkRole = UIInkRole.Default;
                 emptyTitle.Color = new Vector4(0.95f, 0.96f, 0.98f, 1.0f);
                 emptyBody.Color = new Vector4(0.76f, 0.79f, 0.84f, 1.0f);
                 emptyBody.Dim = false;
@@ -1813,41 +1998,57 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             };
         }
 
+        protected override void OnSkinChanged(UISkin skin)
+        {
+            base.OnSkinChanged(skin);
+            if (isCrashedState)
+            {
+                emptyTitle.Color = null;
+                emptyTitle.InkRole = UIInkRole.Primary;
+                emptyBody.Color = null;
+                emptyBody.InkRole = UIInkRole.Secondary;
+                emptyBody.Dim = false;
+            }
+        }
+
         protected override void Paint(UIDrawList list)
         {
-            list.Box(Bounds, new Vector4(0.03f, 0.035f, 0.045f, 1.0f));
+            list.PushClip(Bounds);
+            try
+            {
+                list.Box(Bounds, new Vector4(0.03f, 0.035f, 0.045f, 1.0f));
 
-            Texture? tex = owner.ActiveTexture;
-            bool isRunningOrPaused = owner.host.State is HorizonSessionState.Running or HorizonSessionState.Paused;
-            if (tex is not null && tex.Handle != 0 && !currentDrawRect.IsEmpty && !isCrashedState)
-            {
-                list.Image(tex, currentDrawRect, Vector4.One);
-                PaintGizmoOverlay(list);
-                if (IsFocused)
-                    list.Frame(currentDrawRect, 1.5f, list.Skin.AccentColor);
-            }
-            else if (isCrashedState && !centerStack.Bounds.IsEmpty)
-            {
-                UIRect cb = centerStack.Bounds;
-                UIRect safe = Bounds.Shrink(new UIEdges(6.0f));
-                float maxCardW = MathF.Min(560.0f, MathF.Max(220.0f, safe.Width));
-                float cardW = MathF.Min(maxCardW, cb.Width + 56.0f);
-                float minX = MathF.Max(safe.Min.X, cb.Center.X - cardW * 0.5f);
-                float maxX = MathF.Min(safe.Max.X, minX + cardW);
-                float minY = MathF.Max(safe.Min.Y, cb.Min.Y - 20.0f);
-                float maxY = MathF.Min(safe.Max.Y, cb.Max.Y + 20.0f);
-                var card = new UIRect(new Vector2(minX, minY), new Vector2(maxX, maxY));
-                var (cardFill, cardBorder) = CrashCardColors(list.Skin);
-                list.Box(card, cardFill);
-                list.RoundOutline(card, list.Skin.CornerRadius, 1.5f, cardBorder);
-            }
-            else if (IsFocused)
-            {
-                list.Frame(Bounds, 1.5f, list.Skin.AccentColor);
-            }
+                Texture? tex = owner.ActiveTexture;
+                bool isRunningOrPaused = owner.host.State is HorizonSessionState.Running or HorizonSessionState.Paused;
+                if (tex is not null && tex.Handle != 0 && !currentDrawRect.IsEmpty && !isCrashedState)
+                {
+                    list.Image(tex, currentDrawRect, Vector4.One);
+                    PaintGizmoOverlay(list);
+                    if (IsFocused)
+                        list.Frame(currentDrawRect, 1.5f, list.Skin.AccentColor);
+                }
+                else if (isCrashedState && !centerStack.Bounds.IsEmpty)
+                {
+                    UIRect card = ComputeCrashCardBounds(Bounds);
+                    if (!card.IsEmpty)
+                    {
+                        var (cardFill, cardBorder) = CrashCardColors(list.Skin);
+                        list.Box(card, cardFill);
+                        list.RoundOutline(card, list.Skin.CornerRadius, 1.5f, cardBorder);
+                    }
+                }
+                else if (IsFocused)
+                {
+                    list.Frame(Bounds, 1.5f, list.Skin.AccentColor);
+                }
 
-            if (isRunningOrPaused && !isCrashedState && Bounds.Width > 180.0f && Bounds.Height > 60.0f)
-                PaintInputHintPill(list);
+                if (isRunningOrPaused && !isCrashedState && Bounds.Width > 180.0f && Bounds.Height > 60.0f)
+                    PaintInputHintPill(list);
+            }
+            finally
+            {
+                list.PopClip();
+            }
         }
 
         private void PaintInputHintPill(UIDrawList list)

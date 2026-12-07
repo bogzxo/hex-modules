@@ -101,17 +101,18 @@ internal sealed partial class AgenticController
 
         // The machine it runs on, while there's more than one to say (DawnScene.LinkFleet), and who started it after that
         float fromAt = 38 + LinkCardBadge(root, remote, -CARD_TOP + 1, out Badge? deviceBadge);
-        var from = root.Add(new Label { Anchor = Origin.TopLeft, Pivot = Origin.TopLeft, Position = new Vector2(fromAt, -CARD_TOP - 1), TextScale = CARD_SMALL, Dim = true, Color = remoteDim, Align = Origin.Left });
+        var from = root.Add(new Label { Anchor = Origin.TopLeft, Pivot = Origin.TopLeft, Position = new Vector2(fromAt, -CARD_TOP - 1), TextScale = CARD_SMALL, InkRole = remote is not null ? UIInkRole.Default : UIInkRole.Muted, Color = remoteDim, Align = Origin.Left });
         // How it's doing as a badge in the colour of it, a beating dot while it works. It was words in a colour, which read
         // as one more line of the card's small print
         var state = root.Add(new Badge { Anchor = Origin.TopRight, Pivot = Origin.TopRight, Position = new Vector2(closable ? -30 : -10, -CARD_TOP + 2), TextScale = CARD_SMALL });
-        var name = root.Add(new Label { Anchor = Origin.TopLeft, Pivot = Origin.TopLeft, Position = new Vector2(10, -CARD_TITLE), TextScale = CARD_NAME, Bold = chat == agentChat, Dim = quiet, Color = quiet ? remoteDim : null, Align = Origin.Left });
+        var name = root.Add(new Label { Anchor = Origin.TopLeft, Pivot = Origin.TopLeft, Position = new Vector2(10, -CARD_TITLE), TextScale = CARD_NAME, Bold = chat == agentChat, InkRole = quiet && remoteDim is null ? UIInkRole.Muted : UIInkRole.Primary, Color = quiet ? remoteDim : null, Align = Origin.Left });
+        Panel? railPanel = null;
         if (rail)
         {
-            Vector4 warning = skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f);
-            root.Add(new Panel { Anchor = Origin.Left, Pivot = Origin.Left, Size = new Vector2(3, AGENT_CARD - 24), Position = new Vector2(2, 0), Radius = 1.5f, Color = warning with { W = 0.9f } });
+            Vector4 warning = skin?.Tokens.ResolveInk(UIInkRole.Warning) ?? skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f);
+            railPanel = root.Add(new Panel { Anchor = Origin.Left, Pivot = Origin.Left, Size = new Vector2(3, AGENT_CARD - 24), Position = new Vector2(2, 0), Radius = 1.5f, Color = warning with { W = 0.9f } });
         }
-        var under = root.Add(new Label { Anchor = Origin.TopLeft, Pivot = Origin.TopLeft, Position = new Vector2(10, -CARD_UNDER), TextScale = CARD_SMALL, Dim = true, Color = remoteDim, Align = Origin.Left });
+        var under = root.Add(new Label { Anchor = Origin.TopLeft, Pivot = Origin.TopLeft, Position = new Vector2(10, -CARD_UNDER), TextScale = CARD_SMALL, InkRole = remote is not null ? UIInkRole.Default : UIInkRole.Muted, Color = remoteDim, Align = Origin.Left });
         // A double click on the name renames it in place, the box over it while it does (DawnScene.AgentsPanel.Rename)
         pick.Title = name;
         if (remote is not null)
@@ -137,24 +138,45 @@ internal sealed partial class AgenticController
         // What the card was last written from, its words made again only when one of these moved. Selection state is
         // updated in place so switching chats never rebuilds the fleet or sidebar card list.
         bool finishedQuiet = quiet || (chat.Settled && remote is null);
-        (int Version, int Seconds, bool Unread, int Mail, int Width, string? Model, bool Stopped, bool Selected) drawn = (-1, -1, false, -1, -1, null, false, false);
+        (int Version, int Seconds, bool Unread, int Mail, int Width, string? Model, bool Stopped, bool Selected, int SkinHash) drawn = (-1, -1, false, -1, -1, null, false, false, 0);
 
         void Refresh(float width)
         {
+            UISkin? currentSkin = Skin;
+            int skinHash = SkinColourKey(currentSkin);
             bool selected = remote is null ? chat == agentChat : linkRemoteOpen == remote;
-            var now = (chat.Version, Seconds: chat.Running ? (int)chat.TurnSeconds : -1, chat.Unread, Mail: chat.UnreadMailCount(), Width: (int)width, chat.Model, chat.Stopped, Selected: selected);
+            var now = (chat.Version, Seconds: chat.Running ? (int)chat.TurnSeconds : -1, chat.Unread, Mail: chat.UnreadMailCount(), Width: (int)width, chat.Model, chat.Stopped, Selected: selected, SkinHash: skinHash);
             if (now == drawn)
                 return;
-            bool selectionOnly = drawn.Version == now.Version && drawn.Seconds == now.Seconds && drawn.Unread == now.Unread
+            bool skinChanged = drawn.SkinHash != now.SkinHash;
+            bool selectionOnly = !skinChanged && drawn.Version == now.Version && drawn.Seconds == now.Seconds && drawn.Unread == now.Unread
                 && drawn.Mail == now.Mail && drawn.Width == now.Width && drawn.Model == now.Model && drawn.Stopped == now.Stopped;
             drawn = now;
             pick.Selected = selected;
             name.Bold = selected;
             bool isQuiet = finishedQuiet && !selected;
-            name.Dim = isQuiet;
-            name.Color = isQuiet ? remoteDim : null;
+            Vector4? currentRemoteDim = remote is not null ? LinkChatDimInk() : null;
+            name.Dim = false;
+            name.InkRole = isQuiet && currentRemoteDim is null ? UIInkRole.Muted : UIInkRole.Primary;
+            name.Color = isQuiet ? currentRemoteDim : null;
             if (selectionOnly)
                 return;
+            if (skinChanged)
+            {
+                Vector4 currentTint = AgentTint(chat.Agent, currentSkin);
+                if (remote is not null)
+                    currentTint = LinkChatReadableInk(currentTint, chip: true);
+                agentBadge.Colour = currentTint;
+                if (railPanel is not null)
+                    railPanel.Color = (currentSkin?.Tokens.ResolveInk(UIInkRole.Warning) ?? currentSkin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)) with { W = 0.9f };
+                context.Track = (currentSkin?.Palette.Track ?? new Vector4(0, 0, 0, 0.35f)) with { W = 0.5f };
+                from.Dim = false;
+                from.InkRole = remote is not null ? UIInkRole.Default : UIInkRole.Muted;
+                from.Color = currentRemoteDim;
+                under.Dim = false;
+                under.InkRole = remote is not null ? UIInkRole.Default : UIInkRole.Muted;
+                under.Color = currentRemoteDim;
+            }
             float room = width - indent;
             FitChatRename(chat, room);
             string? model = HexAgentModels.Of(chat);
@@ -176,8 +198,8 @@ internal sealed partial class AgenticController
             bool startedBelow = false;
             if (remote is not null && deviceBadge is not null)
             {
-                state.Colour = skin is not null
-                    ? LinkChatReadableInk(LinkBadgeColour(state.Tone) ?? state.ColourIn(skin), chip: true)
+                state.Colour = currentSkin is not null
+                    ? LinkChatReadableInk(LinkBadgeColour(state.Tone) ?? state.ColourIn(currentSkin), chip: true)
                     : null;
                 state.Opacity = 1.0f;
                 stateWidth = LinkChatChipWidth(state);

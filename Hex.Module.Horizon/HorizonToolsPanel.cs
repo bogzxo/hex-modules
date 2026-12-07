@@ -59,6 +59,8 @@ internal sealed class HorizonToolsPanel : Panel
     private readonly Label consoleEmptyLabel;
     private readonly ConcurrentQueue<HorizonLogEntry> logQueue = new();
     private readonly List<HorizonLogEntry> consoleEntries = [];
+    private readonly List<(HorizonLogEntry Entry, Label Row)> consoleRows = [];
+    private UISkin? activeSkin;
 
     private HorizonMetricsSnapshot? pendingMetrics;
     private HorizonContentSnapshot? pendingContent;
@@ -203,15 +205,15 @@ internal sealed class HorizonToolsPanel : Panel
             Fill = UIFill.Horizontal,
             Align = Origin.Left,
             TextScale = 0.125f,
-            Dim = true,
+            InkRole = UIInkRole.Muted,
             Text = said("horizon.no_metrics"),
             Size = new Vector2(0.0f, 20.0f)
         });
-        renderLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
-        simLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
-        gpuLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
-        memoryLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Visible = false, Size = new Vector2(0.0f, 18.0f) });
-        countsLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, Dim = true, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        renderLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Primary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        simLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Primary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        gpuLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Primary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        memoryLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Primary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
+        countsLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Secondary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
         scopesList = profilerBody.Add(new StackPanel
         {
             Direction = UIDirection.Vertical,
@@ -234,7 +236,7 @@ internal sealed class HorizonToolsPanel : Panel
             Fill = UIFill.Horizontal,
             Align = Origin.Left,
             TextScale = 0.125f,
-            Dim = true,
+            InkRole = UIInkRole.Muted,
             Text = said("horizon.no_content"),
             Size = new Vector2(0.0f, 20.0f)
         });
@@ -253,7 +255,7 @@ internal sealed class HorizonToolsPanel : Panel
             Fill = UIFill.Horizontal,
             Align = Origin.Left,
             TextScale = 0.125f,
-            Dim = true,
+            InkRole = UIInkRole.Muted,
             Text = "No log entries yet.",
             Size = new Vector2(0.0f, 20.0f)
         });
@@ -495,7 +497,7 @@ internal sealed class HorizonToolsPanel : Panel
                     Fill = UIFill.Horizontal,
                     Align = Origin.Left,
                     TextScale = 0.115f,
-                    Dim = true,
+                    InkRole = UIInkRole.Secondary,
                     Text = $"{indent}{scope.Name}: {scope.Ms:F3} ms",
                     Size = new Vector2(0.0f, 16.0f)
                 });
@@ -570,6 +572,34 @@ internal sealed class HorizonToolsPanel : Panel
         });
     }
 
+    protected override void OnSkinChanged(UISkin skin)
+    {
+        base.OnSkinChanged(skin);
+        RefreshConsoleTheme(skin);
+    }
+
+    internal StackPanel ConsoleBody => consoleBody;
+
+    internal void AddConsoleEntriesForTests(IEnumerable<HorizonLogEntry> entries)
+    {
+        var added = new List<HorizonLogEntry>();
+        foreach (HorizonLogEntry entry in entries)
+        {
+            consoleEntries.Add(entry);
+            added.Add(entry);
+        }
+        if (added.Count > 0)
+            AppendConsoleEntries(added);
+    }
+
+    internal void RefreshConsoleTheme(UISkin skin)
+    {
+        activeSkin = skin;
+        for (int i = 0; i < consoleRows.Count; i++)
+            ApplyConsoleRowStyle(consoleRows[i].Entry, consoleRows[i].Row, skin);
+        wakeUi();
+    }
+
     private void AppendConsoleEntries(List<HorizonLogEntry> entries)
     {
         bool addedAny = false;
@@ -580,6 +610,7 @@ internal sealed class HorizonToolsPanel : Panel
                 if (consoleEmptyLabel.Parent is not null)
                     consoleBody.Remove(consoleEmptyLabel);
                 consoleBody.Add(row);
+                consoleRows.Add((entries[i], row));
                 addedAny = true;
             }
         }
@@ -590,12 +621,14 @@ internal sealed class HorizonToolsPanel : Panel
     private void RebuildConsole()
     {
         ClearChildren(consoleBody);
+        consoleRows.Clear();
         int shown = 0;
         for (int i = 0; i < consoleEntries.Count; i++)
         {
             if (TryBuildConsoleLabel(consoleEntries[i]) is { } row)
             {
                 consoleBody.Add(row);
+                consoleRows.Add((consoleEntries[i], row));
                 shown++;
             }
         }
@@ -628,47 +661,54 @@ internal sealed class HorizonToolsPanel : Panel
             return null;
         }
 
-        UISkin? skin = Module?.Compositor.Skin;
-        string stamp = entry.Timestamp.ToString("HH:mm:ss");
-        string text;
-        Vector4? color = null;
-        bool dim = false;
-
-        if (isSep)
-        {
-            text = $"[{stamp}] {entry.Message}";
-            if (skin is not null)
-                color = skin.InfoColor with { W = 0.75f };
-            else
-                dim = true;
-        }
-        else if (isErr || isWarn)
-        {
-            Vector4 badgeColor = isErr
-                ? (skin?.ErrorColor ?? new Vector4(1.0f, 0.48f, 0.50f, 1.0f))
-                : (skin?.WarningColor ?? new Vector4(1.0f, 0.80f, 0.34f, 1.0f));
-            Vector4 textColor = skin?.TextColor ?? new Vector4(0.92f, 0.94f, 0.97f, 1.0f);
-            Vector4 stampColor = skin is not null
-                ? Vector4.Lerp(skin.DimTextColor, skin.TextColor, 0.35f)
-                : new Vector4(0.70f, 0.73f, 0.78f, 1.0f);
-            text = $"[color:{HexColour(stampColor)}][{stamp}][/color] [color:{HexColour(badgeColor)}][{entry.Level}][/color] [color:{HexColour(textColor)}]{UIRichText.Literal(entry.Message)}[/color]";
-        }
-        else
-        {
-            text = $"[{stamp}] [{entry.Level}] {entry.Message}";
-            color = skin is not null ? skin.TextColor : null;
-        }
-
-        return new Label
+        var row = new Label
         {
             Fill = UIFill.Horizontal,
             Align = Origin.Left,
             TextScale = 0.12f,
-            Color = color,
-            Dim = dim,
-            Text = text,
             Size = new Vector2(0.0f, 17.0f)
         };
+        ApplyConsoleRowStyle(entry, row, activeSkin ?? Module?.Compositor.Skin);
+        return row;
+    }
+
+    private void ApplyConsoleRowStyle(HorizonLogEntry entry, Label label, UISkin? skin)
+    {
+        bool isSep = entry.Level.Equals("separator", StringComparison.OrdinalIgnoreCase);
+        bool isErr = entry.Level.Equals("error", StringComparison.OrdinalIgnoreCase);
+        bool isWarn = entry.Level.Equals("warn", StringComparison.OrdinalIgnoreCase)
+            || entry.Level.Equals("warning", StringComparison.OrdinalIgnoreCase);
+
+        string stamp = entry.Timestamp.ToString("HH:mm:ss");
+        label.Color = null;
+        label.Dim = false;
+
+        if (isSep)
+        {
+            label.Text = $"[{stamp}] {entry.Message}";
+            label.InkRole = UIInkRole.Info;
+            if (skin is not null)
+                label.Color = skin.Tokens.ResolveInk(UIInkRole.Info) with { W = 0.80f };
+        }
+        else if (isErr || isWarn)
+        {
+            Vector4 badgeColor = skin is not null
+                ? skin.Tokens.ResolveInk(isErr ? UIInkRole.Danger : UIInkRole.Warning)
+                : (isErr ? new Vector4(1.0f, 0.48f, 0.50f, 1.0f) : new Vector4(1.0f, 0.80f, 0.34f, 1.0f));
+            Vector4 textColor = skin is not null
+                ? skin.Tokens.ResolveInk(UIInkRole.Primary)
+                : new Vector4(0.92f, 0.94f, 0.97f, 1.0f);
+            Vector4 stampColor = skin is not null
+                ? skin.Tokens.ResolveInk(UIInkRole.Muted)
+                : new Vector4(0.70f, 0.73f, 0.78f, 1.0f);
+            label.InkRole = UIInkRole.Default;
+            label.Text = $"[color:{HexColour(stampColor)}][{stamp}][/color] [color:{HexColour(badgeColor)}][{entry.Level}][/color] [color:{HexColour(textColor)}]{UIRichText.Literal(entry.Message)}[/color]";
+        }
+        else
+        {
+            label.InkRole = UIInkRole.Primary;
+            label.Text = $"[{stamp}] [{entry.Level}] {entry.Message}";
+        }
     }
 
     private static string HexColour(Vector4 c) =>

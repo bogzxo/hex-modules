@@ -86,6 +86,7 @@ internal sealed class HorizonInspectorPanel : Panel
             Align = Origin.Left,
             TextScale = 0.135f,
             Bold = true,
+            InkRole = UIInkRole.Primary,
             Text = said("horizon.inspector"),
             Size = new Vector2(0.0f, 24.0f)
         });
@@ -95,7 +96,7 @@ internal sealed class HorizonInspectorPanel : Panel
             Fill = UIFill.Horizontal,
             Align = Origin.Left,
             TextScale = 0.115f,
-            Dim = false,
+            InkRole = UIInkRole.Secondary,
             Visible = false,
             Size = new Vector2(0.0f, 18.0f)
         });
@@ -105,7 +106,7 @@ internal sealed class HorizonInspectorPanel : Panel
             Fill = UIFill.Horizontal,
             Align = Origin.Center,
             TextScale = 0.125f,
-            Dim = true,
+            InkRole = UIInkRole.Muted,
             Text = said("horizon.select_to_inspect"),
             Size = new Vector2(0.0f, 26.0f)
         });
@@ -263,7 +264,10 @@ internal sealed class HorizonInspectorPanel : Panel
         });
     }
 
-    private void ApplyInspectedObject(HorizonInspectedObject obj)
+    internal Label SubtitleLabel => subtitleLabel;
+    internal StackPanel BodyPanel => body;
+
+    internal void ApplyInspectedObject(HorizonInspectedObject obj)
     {
         currentObject = obj;
         backButton.Visible = history.Count > 0;
@@ -282,7 +286,8 @@ internal sealed class HorizonInspectorPanel : Panel
         titleLabel.Text = string.IsNullOrWhiteSpace(obj.Name) ? obj.ObjectType : obj.Name;
 
         string pathSuffix = obj.Path.Count > 0 ? "  ·  " + string.Join(".", obj.Path) : string.Empty;
-        subtitleLabel.Color = SecondaryLabelInk(Module?.Compositor.Skin);
+        subtitleLabel.Color = null;
+        subtitleLabel.InkRole = UIInkRole.Secondary;
         subtitleLabel.Text = string.IsNullOrEmpty(obj.Namespace)
             ? $"{obj.ObjectType}{pathSuffix}"
             : $"{obj.ObjectType} ({obj.Namespace}){pathSuffix}";
@@ -344,7 +349,7 @@ internal sealed class HorizonInspectorPanel : Panel
             Fill = UIFill.Horizontal,
             Align = Origin.Left,
             TextScale = 0.12f,
-            Color = SecondaryLabelInk(Module?.Compositor.Skin),
+            InkRole = UIInkRole.Secondary,
             Text = $"{member.Name}",
             Tooltip = $"{member.TypeName} ({member.DeclaredBy})",
             Size = new Vector2(0.0f, 16.0f)
@@ -384,7 +389,7 @@ internal sealed class HorizonInspectorPanel : Panel
                 Fill = UIFill.Horizontal,
                 Align = Origin.Left,
                 TextScale = 0.125f,
-                Color = SecondaryLabelInk(Module?.Compositor.Skin),
+                InkRole = UIInkRole.Secondary,
                 Text = FormatReadonly(member.Value),
                 Size = new Vector2(0.0f, 20.0f)
             });
@@ -778,7 +783,7 @@ internal sealed class HorizonInspectorPanel : Panel
                     Fill = UIFill.Horizontal,
                     Align = Origin.Left,
                     TextScale = 0.12f,
-                    Dim = true,
+                    InkRole = UIInkRole.Secondary,
                     Text = FormatReadonly(member.Value),
                     Size = new Vector2(0.0f, 18.0f)
                 });
@@ -840,8 +845,15 @@ internal sealed class HorizonInspectorPanel : Panel
             binding.CommitPending();
     }
 
-    private static Vector4? SecondaryLabelInk(UISkin? skin) =>
-        skin is null ? null : Vector4.Lerp(skin.DimTextColor, skin.TextColor, 0.45f) with { W = 1.0f };
+    protected override void OnSkinChanged(UISkin skin)
+    {
+        base.OnSkinChanged(skin);
+        titleLabel.InkRole = UIInkRole.Primary;
+        subtitleLabel.InkRole = UIInkRole.Secondary;
+        subtitleLabel.Color = null;
+        emptyLabel.InkRole = UIInkRole.Muted;
+        wakeUi();
+    }
 
     private static string ComputeSignature(HorizonInspectedObject obj)
     {

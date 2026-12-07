@@ -32,7 +32,7 @@ internal sealed partial class AgenticController
         ? 0
         : HashCode.Combine(
             skin.Theme,
-            skin.Palette.LightField,
+            skin.Tokens.IsLight,
             skin.TextColor,
             skin.Palette.DimText,
             skin.Palette.Accent,
@@ -289,7 +289,9 @@ internal sealed partial class AgenticController
                 : systems.Length.ToString(CultureInfo.InvariantCulture);
             if (nearest is not null)
             {
-                Vector4 warn = nearest.State == HexAgentLimitState.Hit ? currentSkin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f) : currentSkin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f);
+                Vector4 warn = nearest.State == HexAgentLimitState.Hit
+                    ? currentSkin?.Tokens.ResolveInk(UIInkRole.Danger) ?? currentSkin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f)
+                    : currentSkin?.Tokens.ResolveInk(UIInkRole.Warning) ?? currentSkin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f);
                 said = $"[color:{HexColour(warn)}]$(warning) {UIRichText.Literal(HexAgentLimits.KindName(nearest.Kind))} {near}%[/color] · {said}";
             }
             if (summary.Text != said)
@@ -348,17 +350,17 @@ internal sealed partial class AgenticController
                 SystemsFolded(panel);
             }
         });
-        head.Add(new Label { Text = $"$({(open ? "chevron-down" : "chevron-right")})", TextScale = 0.1f, Dim = true, Anchor = Origin.Left, Pivot = Origin.Left, Position = new Vector2(4, 0) });
+        head.Add(new Label { Text = $"$({(open ? "chevron-down" : "chevron-right")})", TextScale = 0.1f, InkRole = UIInkRole.Muted, Anchor = Origin.Left, Pivot = Origin.Left, Position = new Vector2(4, 0) });
         var badge = head.Add(new Panel { Anchor = Origin.Left, Pivot = Origin.Left, Position = new Vector2(18, 0), Size = new Vector2(22, 14), Radius = 3, Color = initialTint with { W = 0.24f }, Outline = initialTint with { W = 0.42f } });
         var badgeLabel = badge.Add(new Label { Text = $"[color:{HexColour(initialTint)}]{Initials(system.Name)}[/color]", TextScale = 0.1f, Bold = true, Anchor = Origin.Center, Pivot = Origin.Center });
-        var name = head.Add(new Label { Anchor = Origin.Left, Pivot = Origin.Left, Position = new Vector2(SYSTEM_INDENT, 0), TextScale = 0.13f, Bold = true, Align = Origin.Left });
+        var name = head.Add(new Label { Anchor = Origin.Left, Pivot = Origin.Left, Position = new Vector2(SYSTEM_INDENT, 0), TextScale = 0.13f, Bold = true, InkRole = UIInkRole.Primary, Align = Origin.Left });
         var state = head.Add(new Label { Anchor = Origin.Right, Pivot = Origin.Right, Position = new Vector2(-6, 0), TextScale = 0.125f, Align = Origin.Right });
 
         // Its lines, an icon each as the Details column has them, each hidden while it has nothing to say, so a system not
         // used yet is its head alone
         // A line is a label in a row put in under the name, a label's own padding isn't kept by the stack it's in
         Label Line() => into.Add(new Panel { Fill = UIFill.Horizontal, Size = new Vector2(0, 16), Padding = new UIEdges(SYSTEM_INDENT, 0, 6, 0), Color = Vector4.Zero, Visible = false })
-            .Add(new Label { TextScale = 0.125f, Dim = true, Align = Origin.Left, Anchor = Origin.Left, Pivot = Origin.Left });
+            .Add(new Label { TextScale = 0.125f, InkRole = UIInkRole.Secondary, Align = Origin.Left, Anchor = Origin.Left, Pivot = Origin.Left });
         Label? install = open && missing ? Line() : null;
         Label? used = open ? Line() : null, models = open ? Line() : null, context = open ? Line() : null;
         Panel? track = null, groove = null, fill = null;
@@ -423,13 +425,11 @@ internal sealed partial class AgenticController
             drawn = now;
 
             Vector4 tint = AgentTint(system.Id, skin);
-            Vector4 dim = skin?.Palette.DimText ?? new Vector4(0.6f, 0.6f, 0.6f, 1.0f);
-            Vector4 readyInk = skin is not null
-                ? Vector4.Lerp(dim, skin.Palette.Text, 0.45f) with { W = 1.0f }
-                : new Vector4(0.76f, 0.79f, 0.84f, 1.0f);
-            Vector4 error = skin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f);
+            Vector4 dim = skin?.Tokens.ResolveInk(UIInkRole.Muted) ?? skin?.Palette.DimText ?? new Vector4(0.6f, 0.6f, 0.6f, 1.0f);
+            Vector4 readyInk = skin?.Tokens.ResolveInk(UIInkRole.Secondary) ?? new Vector4(0.76f, 0.79f, 0.84f, 1.0f);
+            Vector4 error = skin?.Tokens.ResolveInk(UIInkRole.Danger) ?? skin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f);
             Vector4 trackColour = skin?.Palette.Track ?? new Vector4(0, 0, 0, 0.35f);
-            badge.Color = tint with { W = skin?.Palette.LightField == true ? 0.16f : 0.24f };
+            badge.Color = tint with { W = skin?.Tokens.IsLight == true ? 0.16f : 0.24f };
             badge.Outline = tint with { W = 0.42f };
             string badgeText = $"[color:{HexColour(tint)}]{Initials(system.Name)}[/color]";
             if (badgeLabel.Text != badgeText)
@@ -493,7 +493,7 @@ internal sealed partial class AgenticController
                     track.Visible = fullest is not null;
                 fill.Size = new Vector2(MathF.Max(3, (width - SYSTEM_INDENT - 6) * share), 4);
                 fill.Color = share > 0.9f ? error
-                    : share > 0.75f ? skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)
+                    : share > 0.75f ? skin?.Tokens.ResolveInk(UIInkRole.Warning) ?? skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)
                     : tint;
             }
 
@@ -527,13 +527,13 @@ internal sealed partial class AgenticController
     /// whatever the look. Red once it's reached, whichever it is.
     /// </summary>
     internal static Vector4 LimitColour(HexAgentLimit limit, UISkin? skin) =>
-        limit.State == HexAgentLimitState.Hit ? skin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f)
+        limit.State == HexAgentLimitState.Hit ? skin?.Tokens.ResolveInk(UIInkRole.Danger) ?? skin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f)
         : limit.Kind switch
         {
             "five_hour" => RunningBlue(skin),
             "seven_day" => new Vector4(0.66f, 0.52f, 0.98f, 1.0f),
             "seven_day_opus" or "seven_day_sonnet" or "claude_five_hour" or "claude_seven_day" => new Vector4(0.36f, 0.78f, 0.74f, 1.0f),
-            _ => skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)
+            _ => skin?.Tokens.ResolveInk(UIInkRole.Warning) ?? skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)
         };
 
     /// <summary>A bar of how much of a limit is gone, as wide as it's given, in the limit's own colour.</summary>
@@ -550,8 +550,8 @@ internal sealed partial class AgenticController
         string line = $"$({LimitIcon(limit)}) {UIRichText.Literal(HexAgentLimits.LimitLine(limit, DateTimeOffset.Now))}";
         return limit.State switch
         {
-            HexAgentLimitState.Hit => $"[color:{HexColour(skin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f))}]{line}[/color]",
-            HexAgentLimitState.Warning => $"[color:{HexColour(skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f))}]{line}[/color]",
+            HexAgentLimitState.Hit => $"[color:{HexColour(skin?.Tokens.ResolveInk(UIInkRole.Danger) ?? skin?.Palette.Error ?? new Vector4(1.0f, 0.42f, 0.38f, 1.0f))}]{line}[/color]",
+            HexAgentLimitState.Warning => $"[color:{HexColour(skin?.Tokens.ResolveInk(UIInkRole.Warning) ?? skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f))}]{line}[/color]",
             _ => line
         };
     }

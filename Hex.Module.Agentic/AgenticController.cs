@@ -254,6 +254,46 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
     public void InvalidateAgentOptions() { agentsOptionsDrawn = string.Empty; agentsWait = 0.0f; }
     public void InvalidateAgentsList() => agentsListDrawn = long.MinValue;
     public void InvalidateNoonFleet() { noonFleetDrawn = long.MinValue; noonWait = 0.0f; }
+    void IAgenticModuleService.OnSkinChanged(UISkin skin) => OnSkinChanged(skin);
+
+    internal void OnSkinChanged(UISkin skin)
+    {
+        agentsOptionsDrawn = string.Empty;
+        agentsWait = 0.0f;
+        noonWait = 0.0f;
+        chatRowsFitted = -1;
+        agentsWaitStripDrawn = (-1, null, -1, -1, 0);
+
+        if (agentsView is not null)
+        {
+            float w = agentsView.Size.X;
+            if (w > 0.0f)
+            {
+                for (int i = 0; i < chatRowFits.Count; i++)
+                    chatRowFits[i](w);
+                if (agentsSystems is { } sys)
+                {
+                    for (int i = 0; i < sys.Refresh.Count; i++)
+                        sys.Refresh[i](w - 8.0f);
+                }
+            }
+        }
+
+        if (noonBuilt)
+        {
+            float fw = noonFleet.Size.X;
+            if (fw > 0.0f)
+            {
+                for (int i = 0; i < noonCards.Count; i++)
+                    noonCards[i](fw);
+                if (noonSystems is { } nsys)
+                {
+                    for (int i = 0; i < nsys.Refresh.Count; i++)
+                        nsys.Refresh[i](fw);
+                }
+            }
+        }
+    }
 
     void IAgenticModuleService.BuildAgent()
     {

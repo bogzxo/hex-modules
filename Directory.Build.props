@@ -1,12 +1,12 @@
 <Project>
   <PropertyGroup>
+    <WorkspaceProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))</WorkspaceProps>
+  </PropertyGroup>
+  <Import Project="$(WorkspaceProps)" Condition="'$(WorkspaceProps)' != '' and Exists('$(WorkspaceProps)')" />
+
+  <PropertyGroup>
     <HexRoot Condition="'$(HexRoot)' == ''">$(MSBuildThisFileDirectory)..\</HexRoot>
     <HorizonRoot Condition="'$(HorizonRoot)' == ''">$(HexRoot)horizon\</HorizonRoot>
     <HexModulesRoot Condition="'$(HexModulesRoot)' == ''">$(MSBuildThisFileDirectory)</HexModulesRoot>
   </PropertyGroup>
-
-  <PropertyGroup>
-    <WorkspaceProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))</WorkspaceProps>
-  </PropertyGroup>
-  <Import Project="$(WorkspaceProps)" Condition="'$(WorkspaceProps)' != '' and Exists('$(WorkspaceProps)')" />
 </Project>

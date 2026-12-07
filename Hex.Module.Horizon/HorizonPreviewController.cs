@@ -131,7 +131,9 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             SaveSceneToHor,
             (menu, _) => context.Windows.Menu(menu),
             context.Settings.Values.Get(HorizonModule.ShowGizmos),
-            () => HotReloadCSharp())
+            () => HotReloadCSharp(),
+            dockLayoutPath: !context.Options.SelfTest ? HorizonViewportView.DefaultDockLayoutPath : null,
+            loadSavedDockLayout: !context.Options.SelfTest && !context.Options.Fresh)
         {
             OverlayUpdated = res =>
             {
@@ -605,6 +607,8 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
         viewport.ToggleTools();
     }
 
+    public void ResetDockLayout() => viewport.ResetDockLayout();
+
     public void SaveSceneToHor()
     {
         HorizonGameProject? project = selectedProject ?? host.ActiveProject;
@@ -1046,9 +1050,10 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
     bool IHorizonPreviewService.LayoutOutlines => host.LayoutOutlines;
     bool IHorizonPreviewService.PhysicsOutlines => host.PhysicsOutlines;
     int IHorizonPreviewService.PerformanceOverlayDetail => host.PerformanceOverlayDetail;
-    bool IHorizonPreviewService.HierarchyVisible => viewport.HierarchyPanel.Visible;
-    bool IHorizonPreviewService.InspectorVisible => viewport.InspectorPanel.Visible;
-    bool IHorizonPreviewService.ToolsVisible => viewport.ToolsPanel.Visible;
+    bool IHorizonPreviewService.HierarchyVisible => viewport.HierarchyVisible;
+    bool IHorizonPreviewService.InspectorVisible => viewport.InspectorVisible;
+    bool IHorizonPreviewService.ToolsVisible => viewport.ToolsVisible;
+    void IHorizonPreviewService.ResetDockLayout() => ResetDockLayout();
     bool IHorizonPreviewService.CanExternalHotReload => IsSessionActive && host.HotReload is not null;
     bool IHorizonPreviewService.IsSurfaceFocused => viewport.Surface.IsFocused;
     int IHorizonPreviewService.GizmoModeIndex => (int)viewport.GizmoMode;

@@ -64,11 +64,14 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private static readonly string[] GizmoChoices = [GIZMO_OFF, GIZMO_MOVE, GIZMO_ROTATE, GIZMO_SCALE];
 
     private const float TOOLBAR_HEIGHT = 34.0f;
-    private const float HIERARCHY_WIDTH = 276.0f;
-    private const float INSPECTOR_WIDTH = 312.0f;
-    private const float TOOLS_HEIGHT = 210.0f;
     private const float RESIZE_DEBOUNCE_SECONDS = 0.05f;
     private const int FREE_AFTER_FRAMES = 4;
+
+    public const string PANE_HIERARCHY = "hierarchy";
+    public const string PANE_INSPECTOR = "inspector";
+    public const string PANE_TOOLS = "tools";
+
+    public static string DefaultDockLayoutPath => Path.Combine(HexData.Root, "layouts", "horizon_preview_dock.json");
 
     private readonly HorizonSessionHost host;
     private readonly Func<string, string> said;
@@ -101,10 +104,13 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private readonly Button physicsOutlinesBtn;
     private readonly Button perfOverlayBtn;
     private readonly Label statusLabel;
+    private readonly DockWorkspace dockWorkspace;
     private readonly HorizonHierarchyPanel hierarchyPanel;
     private readonly HorizonViewportSurface surface;
     private readonly HorizonInspectorPanel inspectorPanel;
     private readonly HorizonToolsPanel toolsPanel;
+    private readonly string? dockLayoutPath;
+    private bool suppressDockPersist;
 
     private readonly Lock uploadLock = new();
     private readonly List<(Texture Texture, int Frames)> retiredTextures = [];
@@ -183,10 +189,14 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         return false;
     }
 
+    public DockWorkspace DockWorkspace => dockWorkspace;
     public HorizonViewportSurface Surface => surface;
     public HorizonHierarchyPanel HierarchyPanel => hierarchyPanel;
     public HorizonInspectorPanel InspectorPanel => inspectorPanel;
     public HorizonToolsPanel ToolsPanel => toolsPanel;
+    public bool HierarchyVisible => dockWorkspace.IsPaneVisible(PANE_HIERARCHY);
+    public bool InspectorVisible => dockWorkspace.IsPaneVisible(PANE_INSPECTOR);
+    public bool ToolsVisible => dockWorkspace.IsPaneVisible(PANE_TOOLS);
 
     public event Action<long, string, string>? EntityPicked;
 
@@ -202,7 +212,9 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         Action onSaveScenePressed,
         Action<Menu, Vector2> showContextMenu,
         bool showGizmosDefault = false,
-        Action? onHotReloadCSharpPressed = null)
+        Action? onHotReloadCSharpPressed = null,
+        string? dockLayoutPath = null,
+        bool loadSavedDockLayout = true)
     {
         this.host = host;
         this.said = said;
@@ -214,6 +226,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         this.onReloadPressed = onReloadPressed;
         this.onHotReloadCSharpPressed = onHotReloadCSharpPressed;
         this.onSaveScenePressed = onSaveScenePressed;
+        this.dockLayoutPath = dockLayoutPath;
         gizmoMode = showGizmosDefault ? HorizonGizmoMode.Move : HorizonGizmoMode.Off;
 
         Fill = UIFill.Both;
@@ -439,23 +452,98 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
         toolbar.Configure(statusLabel, FormatToolbarStatusText, [timeScaleDropdown, aspectDropdown]);
 
-        hierarchyPanel = Add(new HorizonHierarchyPanel(host, said, wakeUi, showContextMenu));
-        surface = Add(new HorizonViewportSurface(this, said)
+        hierarchyPanel = new HorizonHierarchyPanel(host, said, wakeUi, showContextMenu)
         {
-            Fill = UIFill.Both
+            Fill = UIFill.Both,
+            Size = Vector2.Zero
+        };
+        surface = new HorizonViewportSurface(this, said)
+        {
+            Fill = UIFill.Both,
+            MinSize = new Vector2(240.0f, 140.0f)
+        };
+        inspectorPanel = new HorizonInspectorPanel(host, said, wakeUi, err => InspectorError?.Invoke(err))
+        {
+            Fill = UIFill.Both,
+            Size = Vector2.Zero
+        };
+        toolsPanel = new HorizonToolsPanel(host, said, wakeUi)
+        {
+            Fill = UIFill.Both,
+            Size = Vector2.Zero
+        };
+
+        dockWorkspace = Add(new DockWorkspace
+        {
+            Fill = UIFill.Both,
+            HeaderHeight = 26.0f,
+            SplitterSize = 5.0f,
+            CenterContent = surface
         });
-        inspectorPanel = Add(new HorizonInspectorPanel(host, said, wakeUi, err => InspectorError?.Invoke(err)));
-        toolsPanel = Add(new HorizonToolsPanel(host, said, wakeUi));
+        dockWorkspace.OnPaneVisibilityChanged = (id, visible) =>
+        {
+            SyncPaneContentVisibility(id, visible);
+            UpdateWorkspaceToggleButtons();
+            PersistDockLayout();
+            requestRedraw();
+        };
+        dockWorkspace.OnLayoutChanged = _ =>
+        {
+            SyncAllPaneContentVisibility();
+            UpdateWorkspaceToggleButtons();
+            PersistDockLayout();
+            requestRedraw();
+        };
+
+        suppressDockPersist = true;
+        try
+        {
+            dockWorkspace.RegisterPane(new DockPane(PANE_HIERARCHY, "Hierarchy", hierarchyPanel)
+            {
+                Icon = "list-tree",
+                DefaultSide = DockSide.Left,
+                DefaultRatio = 0.21f,
+                MinSize = new Vector2(170.0f, 110.0f),
+                DefaultVisible = false
+            });
+            dockWorkspace.RegisterPane(new DockPane(PANE_INSPECTOR, "Inspector", inspectorPanel)
+            {
+                Icon = "settings",
+                DefaultSide = DockSide.Right,
+                DefaultRatio = 0.24f,
+                MinSize = new Vector2(190.0f, 110.0f),
+                DefaultVisible = false
+            });
+            dockWorkspace.RegisterPane(new DockPane(PANE_TOOLS, "Tools", toolsPanel)
+            {
+                Icon = "debug-console",
+                DefaultSide = DockSide.Bottom,
+                DefaultRatio = 0.26f,
+                MinSize = new Vector2(220.0f, 110.0f),
+                DefaultVisible = false
+            });
+
+            if (loadSavedDockLayout
+                && !string.IsNullOrWhiteSpace(this.dockLayoutPath)
+                && DockLayoutSerializer.LoadFromFile(this.dockLayoutPath) is { } savedLayout)
+            {
+                dockWorkspace.ApplyLayout(savedLayout);
+            }
+
+            SyncAllPaneContentVisibility();
+            UpdateWorkspaceToggleButtons();
+        }
+        finally
+        {
+            suppressDockPersist = false;
+        }
 
         hierarchyPanel.SelectionChanged += (id, name, type) =>
         {
             selectedEntityId = id;
             gizmoPollTimer = 0.0f;
-            if (!inspectorPanel.Visible)
-            {
-                inspectorPanel.Visible = true;
-                UpdateWorkspaceToggleButtons();
-            }
+            if (!InspectorVisible)
+                dockWorkspace.SetPaneVisible(PANE_INSPECTOR, true);
             inspectorPanel.SelectRoot(id, name, type);
             if (id > 0)
                 _ = host.SelectObjectAsync(id);
@@ -463,11 +551,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
         toolsPanel.ResourceSelected += (id, name, type) =>
         {
-            if (!inspectorPanel.Visible)
-            {
-                inspectorPanel.Visible = true;
-                UpdateWorkspaceToggleButtons();
-            }
+            if (!InspectorVisible)
+                dockWorkspace.SetPaneVisible(PANE_INSPECTOR, true);
             inspectorPanel.SelectRoot(id, name, type);
         };
 
@@ -485,11 +570,9 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
     protected override Vector2 Measure(UISkin skin)
     {
-        float toolsH = toolsPanel.Visible ? TOOLS_HEIGHT : 0.0f;
-        float leftW = hierarchyPanel.Visible ? HIERARCHY_WIDTH : 0.0f;
-        float rightW = inspectorPanel.Visible ? INSPECTOR_WIDTH : 0.0f;
-        float minW = MathF.Max(toolbar.DesiredSize.X, leftW + rightW + 200.0f);
-        return new Vector2(minW, TOOLBAR_HEIGHT + toolsH + 200.0f) + Padding.Total;
+        Vector2 dockMin = dockWorkspace.DesiredSize;
+        float minW = MathF.Max(toolbar.DesiredSize.X, MathF.Max(dockMin.X, 240.0f));
+        return new Vector2(minW, TOOLBAR_HEIGHT + MathF.Max(dockMin.Y, 140.0f)) + Padding.Total;
     }
 
     protected override void Arrange(UIRect content)
@@ -498,87 +581,68 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         var toolbarRect = new UIRect(new Vector2(content.Min.X, content.Max.Y - toolbarH), content.Max);
         toolbar.ArrangeTree(toolbarRect);
 
-        float midTop = toolbarRect.Min.Y;
-        float availH = MathF.Max(0.0f, midTop - content.Min.Y);
-        float toolsH = toolsPanel.Visible ? MathF.Min(TOOLS_HEIGHT, availH) : 0.0f;
-        if (toolsPanel.Visible)
-            toolsPanel.ArrangeTree(new UIRect(content.Min, new Vector2(content.Max.X, content.Min.Y + toolsH)));
-        else
-            toolsPanel.ArrangeTree(default);
-
-        var midRect = new UIRect(new Vector2(content.Min.X, content.Min.Y + toolsH), new Vector2(content.Max.X, midTop));
-        float minViewportW = MathF.Min(280.0f, midRect.Width * 0.42f);
-        float maxSidesW = MathF.Max(0.0f, midRect.Width - minViewportW);
-        float leftW = 0.0f;
-        float rightW = 0.0f;
-        if (hierarchyPanel.Visible && inspectorPanel.Visible)
-        {
-            float wantedTotal = HIERARCHY_WIDTH + INSPECTOR_WIDTH;
-            if (wantedTotal <= maxSidesW)
-            {
-                leftW = HIERARCHY_WIDTH;
-                rightW = INSPECTOR_WIDTH;
-            }
-            else if (maxSidesW > 0.0f)
-            {
-                float ratio = maxSidesW / wantedTotal;
-                float minEach = MathF.Min(170.0f, maxSidesW * 0.5f);
-                leftW = MathF.Max(minEach, MathF.Floor(HIERARCHY_WIDTH * ratio));
-                rightW = MathF.Max(minEach, maxSidesW - leftW);
-                if (leftW + rightW > maxSidesW)
-                    rightW = MathF.Max(0.0f, maxSidesW - leftW);
-            }
-        }
-        else if (hierarchyPanel.Visible)
-        {
-            leftW = MathF.Min(HIERARCHY_WIDTH, maxSidesW);
-        }
-        else if (inspectorPanel.Visible)
-        {
-            rightW = MathF.Min(INSPECTOR_WIDTH, maxSidesW);
-        }
-
-        if (hierarchyPanel.Visible)
-            hierarchyPanel.ArrangeTree(new UIRect(midRect.Min, new Vector2(midRect.Min.X + leftW, midRect.Max.Y)));
-        else
-            hierarchyPanel.ArrangeTree(default);
-
-        if (inspectorPanel.Visible)
-            inspectorPanel.ArrangeTree(new UIRect(new Vector2(midRect.Max.X - rightW, midRect.Min.Y), midRect.Max));
-        else
-            inspectorPanel.ArrangeTree(default);
-
-        surface.ArrangeTree(new UIRect(
-            new Vector2(midRect.Min.X + leftW, midRect.Min.Y),
-            new Vector2(midRect.Max.X - rightW, midRect.Max.Y)));
+        var dockRect = new UIRect(content.Min, new Vector2(content.Max.X, toolbarRect.Min.Y));
+        dockWorkspace.ArrangeTree(dockRect);
     }
 
-    public void ToggleHierarchy()
+    public void ToggleHierarchy() => dockWorkspace.TogglePane(PANE_HIERARCHY);
+
+    public void ToggleInspector() => dockWorkspace.TogglePane(PANE_INSPECTOR);
+
+    public void ToggleTools() => dockWorkspace.TogglePane(PANE_TOOLS);
+
+    public void ResetDockLayout()
     {
-        hierarchyPanel.Visible = !hierarchyPanel.Visible;
+        dockWorkspace.ResetLayout();
+        SyncAllPaneContentVisibility();
         UpdateWorkspaceToggleButtons();
+        PersistDockLayout();
         requestRedraw();
     }
 
-    public void ToggleInspector()
+    private void SyncPaneContentVisibility(string id, bool visible)
     {
-        inspectorPanel.Visible = !inspectorPanel.Visible;
-        UpdateWorkspaceToggleButtons();
-        requestRedraw();
+        switch (id)
+        {
+            case PANE_HIERARCHY:
+                hierarchyPanel.Visible = visible;
+                break;
+            case PANE_INSPECTOR:
+                inspectorPanel.Visible = visible;
+                break;
+            case PANE_TOOLS:
+                toolsPanel.Visible = visible;
+                break;
+        }
     }
 
-    public void ToggleTools()
+    private void SyncAllPaneContentVisibility()
     {
-        toolsPanel.Visible = !toolsPanel.Visible;
-        UpdateWorkspaceToggleButtons();
-        requestRedraw();
+        hierarchyPanel.Visible = HierarchyVisible;
+        inspectorPanel.Visible = InspectorVisible;
+        toolsPanel.Visible = ToolsVisible;
+    }
+
+    private void PersistDockLayout()
+    {
+        if (suppressDockPersist || disposed || string.IsNullOrWhiteSpace(dockLayoutPath))
+            return;
+
+        try
+        {
+            DockLayoutSerializer.SaveToFile(dockLayoutPath, dockWorkspace.CaptureLayout());
+        }
+        catch
+        {
+            // Layout persistence must never interrupt interactive docking or preview shutdown.
+        }
     }
 
     private void UpdateWorkspaceToggleButtons()
     {
-        hierarchyToggleBtn.Selected = hierarchyPanel.Visible;
-        inspectorToggleBtn.Selected = inspectorPanel.Visible;
-        toolsToggleBtn.Selected = toolsPanel.Visible;
+        hierarchyToggleBtn.Selected = HierarchyVisible;
+        inspectorToggleBtn.Selected = InspectorVisible;
+        toolsToggleBtn.Selected = ToolsVisible;
     }
 
     /// <summary>Updates toolbar chrome, copies newly produced RGBA frames, and flushes debounced resize/input.</summary>
@@ -634,11 +698,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                 gizmoPollTimer = 0.0f;
                 hierarchyPanel.SelectFromExternal(pick.Id);
                 EntityPicked?.Invoke(pick.Id, pick.Name, pick.EntityType);
-                if (!inspectorPanel.Visible)
-                {
-                    inspectorPanel.Visible = true;
-                    UpdateWorkspaceToggleButtons();
-                }
+                if (!InspectorVisible)
+                    dockWorkspace.SetPaneVisible(PANE_INSPECTOR, true);
                 inspectorPanel.SelectRoot(pick.Id, pick.Name, pick.EntityType);
                 _ = host.SelectObjectAsync(pick.Id);
             }
@@ -651,11 +712,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                 selectedEntityId = extSel.Id;
                 gizmoPollTimer = 0.0f;
                 hierarchyPanel.SelectFromExternal(extSel.Id);
-                if (!inspectorPanel.Visible)
-                {
-                    inspectorPanel.Visible = true;
-                    UpdateWorkspaceToggleButtons();
-                }
+                if (!InspectorVisible)
+                    dockWorkspace.SetPaneVisible(PANE_INSPECTOR, true);
                 inspectorPanel.SelectRoot(extSel.Id, extSel.Name, extSel.ObjectType);
             }
         }
@@ -1311,10 +1369,13 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private void OnGizmoModeSelected(string choice) =>
         SetGizmoMode(ParseGizmoMode(choice));
 
+    public void ShowToolsConsole() => OpenConsoleDrawer();
+
     public void OpenConsoleDrawer()
     {
         toolsPanel.Visible = true;
         toolsPanel.OpenConsoleTab();
+        dockWorkspace.FocusPane(PANE_TOOLS);
         UpdateWorkspaceToggleButtons();
         requestRedraw();
     }
@@ -1573,6 +1634,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         if (disposed)
             return;
         disposed = true;
+        dockWorkspace.OnLayoutChanged = null;
+        dockWorkspace.OnPaneVisibilityChanged = null;
 
         host.SelectionChanged -= OnHostSelectionChanged;
         host.DebugStateChanged -= OnHostDebugStateChanged;

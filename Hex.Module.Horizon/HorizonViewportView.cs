@@ -109,6 +109,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private readonly HorizonViewportSurface surface;
     private readonly HorizonInspectorPanel inspectorPanel;
     private readonly HorizonToolsPanel toolsPanel;
+    private readonly IDawnExternalDockHost? externalDockHost;
     private readonly string? dockLayoutPath;
     private bool suppressDockPersist;
 
@@ -197,6 +198,10 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     public bool HierarchyVisible => dockWorkspace.IsPaneVisible(PANE_HIERARCHY);
     public bool InspectorVisible => dockWorkspace.IsPaneVisible(PANE_INSPECTOR);
     public bool ToolsVisible => dockWorkspace.IsPaneVisible(PANE_TOOLS);
+    public bool HasExternalDockedPanes =>
+        dockWorkspace.GetExternalZone(PANE_HIERARCHY) is not null
+        || dockWorkspace.GetExternalZone(PANE_INSPECTOR) is not null
+        || dockWorkspace.GetExternalZone(PANE_TOOLS) is not null;
 
     public event Action<long, string, string>? EntityPicked;
 
@@ -214,7 +219,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         bool showGizmosDefault = false,
         Action? onHotReloadCSharpPressed = null,
         string? dockLayoutPath = null,
-        bool loadSavedDockLayout = true)
+        bool loadSavedDockLayout = true,
+        IDawnExternalDockHost? externalDockHost = null)
     {
         this.host = host;
         this.said = said;
@@ -226,6 +232,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         this.onReloadPressed = onReloadPressed;
         this.onHotReloadCSharpPressed = onHotReloadCSharpPressed;
         this.onSaveScenePressed = onSaveScenePressed;
+        this.externalDockHost = externalDockHost;
         this.dockLayoutPath = dockLayoutPath;
         gizmoMode = showGizmosDefault ? HorizonGizmoMode.Move : HorizonGizmoMode.Off;
 
@@ -478,7 +485,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             Fill = UIFill.Both,
             HeaderHeight = 26.0f,
             SplitterSize = 5.0f,
-            CenterContent = surface
+            CenterContent = surface,
+            DragOverlayHost = externalDockHost?.OverlayRoot,
+            ExternalZonesProvider = externalDockHost is not null ? () => [.. externalDockHost.GetExternalZones()] : null,
+            OnDockToExternalZone = externalDockHost is not null ? OnDockPaneToExternalZone : null,
+            OnUndockFromExternalZone = externalDockHost is not null ? (pane, zoneId) => externalDockHost.UndockPane(zoneId, pane.Id) : null
         });
         dockWorkspace.OnPaneVisibilityChanged = (id, visible) =>
         {
@@ -583,6 +594,40 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
         var dockRect = new UIRect(content.Min, new Vector2(content.Max.X, toolbarRect.Min.Y));
         dockWorkspace.ArrangeTree(dockRect);
+    }
+
+    private bool OnDockPaneToExternalZone(DockPane pane, string zoneId)
+    {
+        if (externalDockHost is null)
+            return false;
+
+        return externalDockHost.DockPane(
+            zoneId,
+            pane,
+            beginDrag: (id, pt) => dockWorkspace.BeginExternalPaneDrag(id, pt),
+            updateDrag: pt => dockWorkspace.UpdateExternalPaneDrag(pt),
+            endDrag: pt => dockWorkspace.EndExternalPaneDrag(pt),
+            cancelDrag: () => dockWorkspace.CancelExternalPaneDrag(),
+            requestClose: id => dockWorkspace.SetPaneVisible(id, false));
+    }
+
+    public void UpdateExternalPanels(float dt)
+    {
+        if (disposed)
+            return;
+
+        if (chromeNeedsRefresh)
+        {
+            chromeNeedsRefresh = false;
+            RefreshChrome();
+        }
+
+        if (dockWorkspace.GetExternalZone(PANE_HIERARCHY) is not null && HierarchyVisible)
+            hierarchyPanel.UpdatePanel(dt);
+        if (dockWorkspace.GetExternalZone(PANE_INSPECTOR) is not null && InspectorVisible)
+            inspectorPanel.UpdatePanel(dt);
+        if (dockWorkspace.GetExternalZone(PANE_TOOLS) is not null && ToolsVisible)
+            toolsPanel.UpdatePanel(dt);
     }
 
     public void ToggleHierarchy() => dockWorkspace.TogglePane(PANE_HIERARCHY);
@@ -1637,6 +1682,20 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         disposed = true;
         dockWorkspace.OnLayoutChanged = null;
         dockWorkspace.OnPaneVisibilityChanged = null;
+
+        if (externalDockHost is not null)
+        {
+            for (int i = 0; i < dockWorkspace.Panes.Count; i++)
+            {
+                DockPane pane = dockWorkspace.Panes[i];
+                if (dockWorkspace.GetExternalZone(pane.Id) is { } zoneId)
+                    externalDockHost.UndockPane(zoneId, pane.Id);
+            }
+        }
+        dockWorkspace.DragOverlayHost = null;
+        dockWorkspace.ExternalZonesProvider = null;
+        dockWorkspace.OnDockToExternalZone = null;
+        dockWorkspace.OnUndockFromExternalZone = null;
 
         host.SelectionChanged -= OnHostSelectionChanged;
         host.DebugStateChanged -= OnHostDebugStateChanged;

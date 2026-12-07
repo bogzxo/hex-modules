@@ -42,6 +42,8 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
     private readonly Action<HexDocument> savedHandler;
     private readonly Action<IReadOnlyList<(string Path, LanguageServerFileChange Change)>> filesChangedHandler;
     private readonly Action debuggerResumedHandler;
+    private readonly Dictionary<string, (DateTime LastWriteUtc, bool IsHorizon)> projectDetectCache = new(Horizon.Core.Platform.PlatformPaths.Comparer);
+    private readonly Lock projectCacheLock = new();
 
     private HorizonGameProject? selectedProject;
     private string? lastEditedCSharpPath;
@@ -49,7 +51,8 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
     private HorizonSessionState lastNotifiedState = HorizonSessionState.Stopped;
     private HorizonSceneSavedResult? pendingSceneSaved;
     private volatile bool chromeDirty;
-    private bool previewShown;
+    private readonly HorizonPreviewTabState tabState = new();
+    private bool? cachedHasWorkspaceHorizonProject;
     private bool syncingShowGizmos;
     private int rudeEditRestarting;
     private bool disposed;
@@ -58,8 +61,23 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
     public HorizonBridgeServer? Bridge => host.Bridge;
     public HorizonAssetReloader Reloader => reloader;
     public HorizonViewportView Viewport => viewport;
-    public bool IsPreviewShown => previewShown;
+    public bool IsTabOpen => tabState.IsTabOpen;
+    public bool IsPreviewShown => tabState.IsPreviewShown;
     public bool IsSessionActive => host.State is HorizonSessionState.Building or HorizonSessionState.Starting or HorizonSessionState.Running or HorizonSessionState.Paused;
+    public bool HasWorkspaceHorizonProject
+    {
+        get
+        {
+            if (selectedProject is not null)
+                return true;
+            if (cachedHasWorkspaceHorizonProject is { } cached)
+                return cached;
+
+            bool found = FindGameProjects().Count > 0;
+            cachedHasWorkspaceHorizonProject = found;
+            return found;
+        }
+    }
 
     public HorizonPreviewController(
         DawnContext context,
@@ -71,7 +89,8 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
         Action applyView,
         Action? onShowGizmosChanged = null,
         Func<UIModule, UIRect, System.Numerics.Vector4>? mcpBox = null,
-        Func<Task<ImagePixels>>? captureWindowPixels = null)
+        Func<Task<ImagePixels>>? captureWindowPixels = null,
+        IDawnExternalDockHost? externalDockHost = null)
     {
         this.context = context;
         this.debugger = debugger;
@@ -133,7 +152,8 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             context.Settings.Values.Get(HorizonModule.ShowGizmos),
             () => HotReloadCSharp(),
             dockLayoutPath: !context.Options.SelfTest ? HorizonViewportView.DefaultDockLayoutPath : null,
-            loadSavedDockLayout: !context.Options.SelfTest && !context.Options.Fresh)
+            loadSavedDockLayout: !context.Options.SelfTest && !context.Options.Fresh,
+            externalDockHost: externalDockHost)
         {
             OverlayUpdated = res =>
             {
@@ -178,13 +198,89 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             workspaceProjects(),
             context.Documents.Current.Path);
 
-    /// <summary>Opens or closes the docked Game Preview viewport in the center editor area.</summary>
-    public void ShowPreview(bool show = true)
+    /// <summary>Cached check whether <paramref name="projectPath"/> is a runnable Horizon game project.</summary>
+    public bool IsHorizonGameProject(string projectPath)
     {
-        if (disposed || previewShown == show)
+        if (string.IsNullOrWhiteSpace(projectPath) || !File.Exists(projectPath))
+            return false;
+
+        string full;
+        DateTime mtime;
+        try
+        {
+            full = Path.GetFullPath(projectPath);
+            mtime = File.GetLastWriteTimeUtc(full);
+        }
+        catch
+        {
+            return false;
+        }
+
+        lock (projectCacheLock)
+        {
+            if (projectDetectCache.TryGetValue(full, out var entry) && entry.LastWriteUtc == mtime)
+                return entry.IsHorizon;
+        }
+
+        bool isHorizon = HorizonProjectDetector.IsHorizonGameProject(full);
+        lock (projectCacheLock)
+            projectDetectCache[full] = (mtime, isHorizon);
+        return isHorizon;
+    }
+
+    /// <summary>Opens the persistent Game Preview tab, optionally activating it in the center host.</summary>
+    public void OpenPreviewTab(bool activate = true)
+    {
+        if (disposed)
             return;
 
-        previewShown = show;
+        if (activate)
+        {
+            var transition = tabState.Open(activate: true);
+            if (transition.PreviewChanged)
+                ApplyPreviewShownState(true);
+            else if (transition.TabChanged)
+                applyView();
+        }
+        else if (tabState.Open(activate: false).TabChanged)
+        {
+            applyView();
+        }
+        context.Redraw();
+    }
+
+    /// <summary>Stops any active preview session and closes the persistent Game Preview tab.</summary>
+    public void ClosePreviewTab()
+    {
+        if (disposed)
+            return;
+
+        if (IsSessionActive)
+            StopPreview();
+
+        var transition = tabState.Close();
+        if (!transition.TabChanged && !transition.PreviewChanged)
+            return;
+
+        viewport.Visible = false;
+        applyView();
+        context.Redraw();
+    }
+
+    /// <summary>Opens or closes the docked Game Preview viewport in the center editor area (tab stays open until explicitly closed).</summary>
+    public void ShowPreview(bool show = true)
+    {
+        if (disposed)
+            return;
+        if (!tabState.SetPreviewShown(show).PreviewChanged)
+            return;
+
+        ApplyPreviewShownState(show);
+        context.Redraw();
+    }
+
+    private void ApplyPreviewShownState(bool show)
+    {
         viewport.Visible = show;
         viewport.RefreshChrome();
         applyView();
@@ -203,18 +299,33 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             }
             viewport.RefreshChrome();
         }
-        context.Redraw();
     }
 
-    public void TogglePreview() => ShowPreview(!previewShown);
+    public void TogglePreview() => ShowPreview(!tabState.IsPreviewShown);
 
-    /// <summary>Builds and launches the workspace's Horizon game inside the embedded preview viewport.</summary>
-    public void PlayInPreview(bool debug = false)
+    /// <summary>Builds and launches a Horizon game project inside the embedded preview viewport.</summary>
+    public void PlayInPreview(bool debug = false, string? projectPath = null)
     {
         if (disposed)
             return;
 
         lastLaunchWasDebug = debug;
+        tabState.Open(activate: false);
+
+        if (!string.IsNullOrWhiteSpace(projectPath))
+        {
+            List<HorizonGameProject> all = FindGameProjects();
+            HorizonGameProject? exact = all.FirstOrDefault(p => Horizon.Core.Platform.PlatformPaths.Same(p.ProjectPath, projectPath));
+            if (exact is null && HorizonProjectDetector.TryInspect(projectPath, out HorizonGameProject? inspected))
+                exact = inspected;
+
+            if (exact is not null)
+            {
+                LaunchProject(exact, debug);
+                return;
+            }
+        }
+
         List<HorizonGameProject> projects = FindGameProjects();
         if (projects.Count == 0)
         {
@@ -459,6 +570,17 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
     {
         reloader.OnWorkspaceFilesChanged(changes);
 
+        for (int i = 0; i < changes.Count; i++)
+        {
+            if (changes[i].Path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (projectCacheLock)
+                    projectDetectCache.Remove(changes[i].Path);
+                cachedHasWorkspaceHorizonProject = null;
+                break;
+            }
+        }
+
         if (disposed || changes.Count == 0 || !HorizonAssetReloader.ShouldAutoReload(reloader.CurrentPolicy))
             return;
         if (host.HotReload is not { } hr)
@@ -588,21 +710,21 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
 
     public void ToggleHierarchy()
     {
-        if (!previewShown)
+        if (!tabState.IsPreviewShown && viewport.DockWorkspace.GetExternalZone(HorizonViewportView.PANE_HIERARCHY) is null)
             ShowPreview(true);
         viewport.ToggleHierarchy();
     }
 
     public void ToggleInspector()
     {
-        if (!previewShown)
+        if (!tabState.IsPreviewShown && viewport.DockWorkspace.GetExternalZone(HorizonViewportView.PANE_INSPECTOR) is null)
             ShowPreview(true);
         viewport.ToggleInspector();
     }
 
     public void ToggleTools()
     {
-        if (!previewShown)
+        if (!tabState.IsPreviewShown && viewport.DockWorkspace.GetExternalZone(HorizonViewportView.PANE_TOOLS) is null)
             ShowPreview(true);
         viewport.ToggleTools();
     }
@@ -732,8 +854,10 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             context.Redraw();
         }
 
-        if (previewShown)
+        if (tabState.IsPreviewShown)
             viewport.UpdateViewport(dt);
+        else if (viewport.HasExternalDockedPanes)
+            viewport.UpdateExternalPanels(dt);
 
         reloader.Update();
     }
@@ -1065,6 +1189,51 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
     bool IHorizonPreviewService.OwnsHotReloadSourceFile(string path) => host.HotReload is { } hr && hr.OwnsSourceFile(path);
     void IHorizonPreviewService.ForwardRawInput(in InputEvent ev) => ForwardRawInput(in ev);
     void IHorizonPreviewService.OnDocumentSaved(HexDocument document) => OnDocumentSaved(document);
-    void IHorizonPreviewService.OnFolderChanged() => selectedProject = null;
+    void IHorizonPreviewService.OnFolderChanged()
+    {
+        selectedProject = null;
+        cachedHasWorkspaceHorizonProject = null;
+        lock (projectCacheLock)
+            projectDetectCache.Clear();
+    }
     void IHorizonPreviewService.OnSkinChanged() => chromeDirty = true;
+}
+
+/// <summary>Tracks persistent Game Preview tab open/active state separately so switching documents keeps the tab open.</summary>
+internal sealed class HorizonPreviewTabState
+{
+    public bool IsTabOpen { get; private set; }
+    public bool IsPreviewShown { get; private set; }
+
+    public (bool TabChanged, bool PreviewChanged) Open(bool activate = true)
+    {
+        bool tabChanged = !IsTabOpen;
+        bool previewChanged = activate && !IsPreviewShown;
+        IsTabOpen = true;
+        if (activate)
+            IsPreviewShown = true;
+        return (tabChanged, previewChanged);
+    }
+
+    public (bool TabChanged, bool PreviewChanged) SetPreviewShown(bool show)
+    {
+        bool tabChanged = false;
+        if (show && !IsTabOpen)
+        {
+            IsTabOpen = true;
+            tabChanged = true;
+        }
+        bool previewChanged = IsPreviewShown != show;
+        IsPreviewShown = show;
+        return (tabChanged, previewChanged);
+    }
+
+    public (bool TabChanged, bool PreviewChanged) Close()
+    {
+        bool tabChanged = IsTabOpen;
+        bool previewChanged = IsPreviewShown;
+        IsTabOpen = false;
+        IsPreviewShown = false;
+        return (tabChanged, previewChanged);
+    }
 }

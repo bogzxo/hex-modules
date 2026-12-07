@@ -24,5 +24,6 @@ public static class HorizonModulePlugin
             ctx.ApplyView,
             ctx.OnShowGizmosChanged,
             ctx.McpBox,
-            ctx.CaptureWindowPixels));
+            ctx.CaptureWindowPixels,
+            ctx.ExternalDockHost));
 }

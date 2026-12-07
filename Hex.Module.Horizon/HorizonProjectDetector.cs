@@ -28,8 +28,15 @@ public static class HorizonProjectDetector
     };
 
     /// <summary>Checks whether <paramref name="projectPath"/> is a runnable Horizon game project.</summary>
-    public static bool IsHorizonGameProject(string projectPath) =>
-        TryInspect(projectPath, out _);
+    public static bool IsHorizonGameProject(string projectPath)
+    {
+        if (string.IsNullOrWhiteSpace(projectPath))
+            return false;
+        string stem = Path.GetFileNameWithoutExtension(projectPath);
+        if (IdeProjectNames.Contains(stem))
+            return false;
+        return TryInspect(projectPath, out HorizonGameProject? game) && game is not null && !IdeProjectNames.Contains(game.Name);
+    }
 
     /// <summary>
     /// Inspects <paramref name="projectPath"/> and returns metadata when it is a runnable Horizon project.

@@ -229,7 +229,8 @@ internal static class LocalAgentProgram
                 Stream pipe = await LocalAgentPipe.ConnectAsync(parsed.Folder, parsed.ChatId, linked.Token).ConfigureAwait(false);
                 client = new McpClient(pipe, pipe);
                 await client.InitializeAsync("hex-local", linked.Token).ConfigureAwait(false);
-                tools = LocalAgentTools.Choose(await client.ListToolsAsync(linked.Token).ConfigureAwait(false));
+                bool hasVision = await ModelSupportsVisionAsync(settings, model, linked.Token).ConfigureAwait(false);
+                tools = LocalAgentTools.Choose(await client.ListToolsAsync(linked.Token).ConfigureAwait(false), vision: hasVision);
             }
             catch (OperationCanceledException)
             {
@@ -319,10 +320,109 @@ internal static class LocalAgentProgram
             && !known.Any(model => string.Equals(model.Model, name, StringComparison.Ordinal)))
             return new AiEditModel(PredictionProviders.OLLAMA, PredictionSettings.ApiUrl(settings), name, null, name, true, settings.AiEditThinking);
 
+        if (name.Length > 0 && PredictionSettings.Provider(settings) == HexSettings.LLAMACPP
+            && name.EndsWith("-vision", StringComparison.OrdinalIgnoreCase)
+            && !known.Any(model => string.Equals(model.Model, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            string baseName = name[..^"-vision".Length];
+            if (known.FirstOrDefault(model => string.Equals(model.Model, baseName, StringComparison.OrdinalIgnoreCase)) is { } replacement)
+            {
+                instead = $"\"{name}\" isn't compatible with llama.cpp; using {replacement.Title} (with mmproj vision) instead.";
+                return replacement;
+            }
+        }
+
         AiEditModel? found = AiEditModels.ForAgent(settings, name.Length > 0 ? name : null);
         if (found is not null && name.Length > 0 && !string.Equals(found.Model, name, StringComparison.Ordinal))
             instead = $"The model \"{name}\" isn't set up here, {found.Title} is used instead.";
         return found;
+    }
+
+    /// <summary>Whether the selected local/linked model can accept image inputs (and should be given screenshot tools).</summary>
+    internal static async Task<bool> ModelSupportsVisionAsync(HexSettings settings, AiEditModel model, CancellationToken cancel)
+    {
+        if (model.Provider == PredictionProviders.LLAMACPP)
+        {
+            if (settings.LlamaCppConfig is { } config)
+                return config.MmprojOf(model.Model) is { } mmproj && File.Exists(mmproj);
+            foreach (LocalModel local in LocalModelLibrary.Shared.Models)
+            {
+                if (string.IsNullOrEmpty(local.MmprojPath) || !File.Exists(local.MmprojPath))
+                    continue;
+                if (string.Equals(local.CatalogId, model.Model, StringComparison.OrdinalIgnoreCase)
+                    || (local.Path is { } path && string.Equals(Path.GetFileNameWithoutExtension(path), model.Model, StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
+            return false;
+        }
+
+        if (model.Provider == PredictionProviders.OLLAMA)
+        {
+            foreach (LocalModel local in LocalModelLibrary.Shared.Models)
+                if (local.Source == LocalModelSource.Ollama
+                    && string.Equals(local.Name, model.Model, StringComparison.OrdinalIgnoreCase)
+                    && local.Caps.HasFlag(LocalModelCaps.Vision))
+                    return true;
+            return await OllamaHasVisionAsync(PredictionProviders.Shared, model.Url, model.Model, cancel).ConfigureAwait(false);
+        }
+
+        foreach (LocalModel local in LocalModelLibrary.Shared.Models)
+        {
+            if (!local.Caps.HasFlag(LocalModelCaps.Vision))
+                continue;
+            if (string.Equals(local.Id, model.Model, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(local.Name, model.Model, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(local.CatalogId, model.Model, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return model.Provider == PredictionProviders.OPENAI && LooksLikeVisionModelName(model.Model);
+    }
+
+    private static bool LooksLikeVisionModelName(string name)
+    {
+        string lower = name.ToLowerInvariant();
+        return lower.Contains("vision", StringComparison.Ordinal)
+            || lower.Contains("-vl", StringComparison.Ordinal)
+            || lower.Contains("vl-", StringComparison.Ordinal)
+            || lower.Contains("qwen3.5", StringComparison.Ordinal)
+            || lower.Contains("qwythos", StringComparison.Ordinal)
+            || lower.Contains("llava", StringComparison.Ordinal)
+            || lower.Contains("pixtral", StringComparison.Ordinal)
+            || lower.Contains("internvl", StringComparison.Ordinal)
+            || lower.Contains("minicpm-v", StringComparison.Ordinal)
+            || lower.Contains("gemma-3", StringComparison.Ordinal)
+            || lower.Contains("gemma3", StringComparison.Ordinal)
+            || lower.Contains("gemma-4", StringComparison.Ordinal)
+            || lower.Contains("gemma4", StringComparison.Ordinal)
+            || lower.Contains("gpt-4o", StringComparison.Ordinal)
+            || lower.Contains("gpt-4.1", StringComparison.Ordinal)
+            || lower.Contains("gpt-5", StringComparison.Ordinal)
+            || lower.Contains("claude-3", StringComparison.Ordinal)
+            || lower.Contains("claude-4", StringComparison.Ordinal)
+            || lower.Contains("gemini-", StringComparison.Ordinal);
+    }
+
+    private static async Task<bool> OllamaHasVisionAsync(HttpClient http, string url, string model, CancellationToken cancel)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? address))
+            return false;
+        string root = address.GetLeftPart(UriPartial.Authority);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            using var body = new StringContent(new JsonObject { ["model"] = model }.ToJsonString(), Encoding.UTF8, "application/json");
+            using HttpResponseMessage response = await http.PostAsync(root + "/api/show", body, timeout.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                return false;
+            JsonNode? shown = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+            return shown?["capabilities"] is JsonArray capabilities && capabilities.Any(each => each?.ToString() == "vision");
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException && !cancel.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     private static string ThinkingOf(string think, bool modelThinks, string tuned) => think switch

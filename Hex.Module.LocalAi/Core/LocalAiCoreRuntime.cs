@@ -31,6 +31,8 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
 
     public void MigrateLocalAi(HexSettings settings)
     {
+        if (settings.EditPredictionsProvider == HexSettings.LLAMACPP)
+            HealIncompatibleLlamaCpp(settings);
         if (settings.LocalAiPredictModel.Length == 0)
             settings.LocalAiPredictModel = settings.EditPredictionsProvider == HexSettings.LLAMACPP
                 ? (settings.LlamaCppModel.Length > 0 ? LocalModelLibrary.FileId(settings.LlamaCppModel) : string.Empty)
@@ -38,6 +40,25 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
         if (settings.LocalAiChatModel.Length == 0)
             settings.LocalAiChatModel = IdOfName(settings, settings.AiEditModel);
         MirrorLocalAi(settings);
+    }
+
+    private void HealIncompatibleLlamaCpp(HexSettings settings)
+    {
+        if (IsLlamaCppIncompatible(settings.LlamaCppModel) && CompatibleReplacement(settings, settings.LlamaCppModel) is { } primary)
+        {
+            string oldStem = Path.GetFileNameWithoutExtension(settings.LlamaCppModel);
+            settings.LlamaCppModel = primary;
+            if (settings.LlamaCppAlias.Length == 0
+                || settings.LlamaCppAlias.Contains("-vision", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(settings.LlamaCppAlias, oldStem, StringComparison.OrdinalIgnoreCase))
+                settings.LlamaCppAlias = LlamaCppModels.OfFile(primary)?.Id ?? Path.GetFileNameWithoutExtension(primary);
+        }
+        if (settings.LocalAiPredictModel.Length > 0 && LocalAiFileOf(settings, settings.LocalAiPredictModel) is { } pred
+            && IsLlamaCppIncompatible(pred) && CompatibleReplacement(settings, pred) is { } predRepl)
+            settings.LocalAiPredictModel = LocalModelLibrary.FileId(predRepl);
+        if (settings.LocalAiChatModel.Length > 0 && LocalAiFileOf(settings, settings.LocalAiChatModel) is { } chat
+            && IsLlamaCppIncompatible(chat) && CompatibleReplacement(settings, chat) is { } chatRepl)
+            settings.LocalAiChatModel = LocalModelLibrary.FileId(chatRepl);
     }
 
     public string IdOfName(HexSettings settings, string name)
@@ -49,10 +70,7 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
             || name.StartsWith("ollama:", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("catalog:", StringComparison.OrdinalIgnoreCase))
             return name;
-        LlamaCppModel? catalog = LlamaCppModels.All.FirstOrDefault(model =>
-            string.Equals(model.Id, name, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(model.Title, name, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(model.File, name, StringComparison.OrdinalIgnoreCase));
+        LlamaCppModel? catalog = FindCatalogModel(name);
         if (catalog is not null)
             return LlamaCppInstalled(settings, catalog) is { } file ? LocalModelLibrary.FileId(file) : "catalog:" + catalog.Id;
         if (name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || name.Contains('\\') || name.Contains('/'))
@@ -130,13 +148,17 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
             return null;
         else
             file = LlamaCppModels.EditModels.Select(model => LlamaCppInstalled(settings, model)).FirstOrDefault(found => found is not null);
+        if (file is not null && IsLlamaCppIncompatible(file))
+            file = CompatibleReplacement(settings, file);
         return file is not null && !SameFile(file, settings.LlamaCppModel) ? file : null;
     }
 
     public string LlamaCppEditFileNamed(HexSettings settings, string name)
     {
-        if (LlamaCppModels.Find(name) is { } catalog)
+        if (FindCatalogModel(name) is { } catalog)
             return LlamaCppInstalled(settings, catalog) ?? Path.Combine(settings.LlamaCppModelsInForce, catalog.File);
+        if (IsLlamaCppIncompatible(name) && CompatibleReplacement(settings, name) is { } replacement)
+            return replacement;
         return name;
     }
 
@@ -177,10 +199,23 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
     {
         if (settings.LlamaCppServer.Length == 0 || settings.LlamaCppModel.Length == 0)
             return null;
-        string? edit = LlamaCppEditFile(settings);
+        string primary = settings.LlamaCppModel;
         string alias = settings.LlamaCppAlias.Length > 0 ? settings.LlamaCppAlias : "local";
+        if (IsLlamaCppIncompatible(primary) && CompatibleReplacement(settings, primary) is { } healed)
+        {
+            primary = healed;
+            if (alias.Contains("-vision", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(alias, Path.GetFileNameWithoutExtension(settings.LlamaCppModel), StringComparison.OrdinalIgnoreCase))
+                alias = LlamaCppModels.OfFile(primary)?.Id ?? Path.GetFileNameWithoutExtension(primary);
+        }
+        string? edit = LlamaCppEditFile(settings);
+        if (edit is not null && SameFile(edit, primary))
+            edit = null;
         string? editAlias = edit is null ? null : LlamaCppEditAlias(settings, edit);
-        IReadOnlyList<(string Alias, string Path)> others = LlamaCppOthers(settings);
+        if (editAlias is not null && string.Equals(editAlias, alias, StringComparison.Ordinal))
+            editAlias += "-edit";
+        IReadOnlyList<(string Alias, string Path)> others = [.. LlamaCppOthers(settings)
+            .Where(other => !SameFile(other.Path, primary) && !string.Equals(other.Alias, alias, StringComparison.Ordinal))];
         var presets = new Dictionary<string, LocalModelPreset>(StringComparer.Ordinal);
         var mmprojs = new Dictionary<string, string>(StringComparer.Ordinal);
         void Preset(string name, string file)
@@ -196,13 +231,82 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
                     mmprojs[name] = projector;
             }
         }
-        Preset(alias, settings.LlamaCppModel);
+        Preset(alias, primary);
         if (edit is not null && editAlias is not null)
             Preset(editAlias, edit);
         foreach ((string other, string file) in others)
             Preset(other, file);
-        return new LlamaCppServerConfig(settings.LlamaCppServer, settings.LlamaCppModel, alias, settings.LlamaCppPort,
+        return new LlamaCppServerConfig(settings.LlamaCppServer, primary, alias, settings.LlamaCppPort,
             settings.LlamaCppContext, settings.LlamaCppOffload, settings.LlamaCppExtraArgs, edit, editAlias, others, presets,
             mmprojs.Count > 0 ? mmprojs : null);
+    }
+
+    private static LlamaCppModel? FindCatalogModel(string name)
+    {
+        LlamaCppModel? direct = LlamaCppModels.All.FirstOrDefault(model =>
+            string.Equals(model.Id, name, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(model.Title, name, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(model.File, name, StringComparison.OrdinalIgnoreCase));
+        if (direct is not null)
+            return direct;
+        string stripped = StripVisionSuffix(name);
+        if (!string.Equals(stripped, name, StringComparison.OrdinalIgnoreCase))
+            return LlamaCppModels.All.FirstOrDefault(model =>
+                string.Equals(model.Id, stripped, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(model.File, stripped, StringComparison.OrdinalIgnoreCase));
+        return null;
+    }
+
+    private static bool IsLlamaCppIncompatible(string? file)
+    {
+        if (string.IsNullOrEmpty(file) || !File.Exists(file))
+            return false;
+        GgufInfo? gguf = LocalModelLibrary.Shared.Find(LocalModelLibrary.FileId(file))?.Gguf ?? GgufReader.Read(file);
+        return gguf?.LlamaCppIncompatible == true;
+    }
+
+    private static string? CompatibleReplacement(HexSettings settings, string incompatibleFile)
+    {
+        string fileName = Path.GetFileName(incompatibleFile);
+        string strippedName = StripVisionSuffix(fileName);
+        string? beside = Path.GetDirectoryName(incompatibleFile);
+        if (!string.Equals(strippedName, fileName, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string? folder in new[] { beside, settings.LlamaCppModelsInForce })
+            {
+                if (string.IsNullOrEmpty(folder))
+                    continue;
+                string candidate = Path.Combine(folder, strippedName);
+                if (File.Exists(candidate) && !IsLlamaCppIncompatible(candidate))
+                    return candidate;
+            }
+        }
+
+        string stem = StripVisionSuffix(Path.GetFileNameWithoutExtension(incompatibleFile));
+        foreach (LlamaCppModel catalog in LlamaCppModels.All)
+        {
+            if (LlamaCppInstalled(settings, catalog) is { } installed && !IsLlamaCppIncompatible(installed)
+                && (stem.StartsWith(catalog.Id, StringComparison.OrdinalIgnoreCase)
+                    || Path.GetFileNameWithoutExtension(catalog.File).Equals(stem, StringComparison.OrdinalIgnoreCase)))
+                return installed;
+        }
+
+        foreach (LlamaCppModel catalog in LlamaCppModels.EditModels)
+            if (LlamaCppInstalled(settings, catalog) is { } installed && !IsLlamaCppIncompatible(installed))
+                return installed;
+
+        foreach (LocalModel model in LocalModelLibrary.Shared.Models)
+            if (model.Path is { } path && model.Source is LocalModelSource.File or LocalModelSource.LmStudio
+                && model.Caps.HasFlag(LocalModelCaps.Chat) && model.Gguf?.LlamaCppIncompatible != true
+                && File.Exists(path) && !IsLlamaCppIncompatible(path))
+                return path;
+
+        return null;
+    }
+
+    private static string StripVisionSuffix(string text)
+    {
+        int at = text.IndexOf("-vision", StringComparison.OrdinalIgnoreCase);
+        return at >= 0 ? text.Remove(at, "-vision".Length) : text;
     }
 }

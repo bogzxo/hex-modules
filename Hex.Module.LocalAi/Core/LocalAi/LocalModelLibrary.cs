@@ -503,6 +503,9 @@ internal sealed class GgufCache
             {
                 if (node is not JsonObject e)
                     continue;
+                // Re-read entries written by older Hex versions that didn't record vision/llama_incompatible flags
+                if (e["llama_incompatible"] is null || e["vision"] is null)
+                    continue;
                 cache.entries[key] = (e["size"]?.GetValue<long>() ?? 0, e["mtime"]?.GetValue<long>() ?? 0, ReadInfo(key, e));
             }
         }

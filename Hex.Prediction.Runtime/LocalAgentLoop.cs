@@ -208,6 +208,7 @@ internal sealed partial class LocalAgentLoop
                     return;
                 }
 
+                List<(string Tool, AgentImage Image)>? toolImages = null;
                 foreach (var call in calls)
                 {
                     editToolRan |= IsEditTool(call.Name);
@@ -222,7 +223,21 @@ internal sealed partial class LocalAgentLoop
                         say(LocalAgentProtocol.Done("repeat"));
                         return;
                     }
-                    await RunCallAsync(call, cancel);
+                    IReadOnlyList<AgentImage>? returned = await RunCallAsync(call, cancel);
+                    if (returned is { Count: > 0 })
+                    {
+                        toolImages ??= [];
+                        foreach (AgentImage image in returned)
+                            toolImages.Add((call.Name, image));
+                    }
+                }
+                // Append any images returned by tool calls as a following user message so all role:"tool" messages
+                // stay contiguous immediately after the assistant's tool_calls (required by OpenAI/Jinja templates).
+                if (toolImages is { Count: > 0 })
+                {
+                    string sources = string.Join(", ", toolImages.Select(item => item.Tool).Distinct(StringComparer.Ordinal));
+                    conversation.Add(new AgentMessage("user", $"[Screenshot returned by {sources}]",
+                        Images: [.. toolImages.Select(item => item.Image)]));
                 }
                 Save();
             }
@@ -247,7 +262,7 @@ internal sealed partial class LocalAgentLoop
     }
 
     /// <summary>One tool call: checked, approved by the mode, run, and its output put in the conversation.</summary>
-    private async Task RunCallAsync(ToolCall call, CancellationToken cancel)
+    private async Task<IReadOnlyList<AgentImage>?> RunCallAsync(ToolCall call, CancellationToken cancel)
     {
         string arguments = string.IsNullOrWhiteSpace(call.ArgumentsJson) ? "{}" : call.ArgumentsJson;
 
@@ -270,7 +285,7 @@ internal sealed partial class LocalAgentLoop
         if (problem != null)
         {
             Finish(call, arguments, problem, true);
-            return;
+            return null;
         }
 
         if (NeedsApproval(call.Name))
@@ -279,7 +294,7 @@ internal sealed partial class LocalAgentLoop
             if (!await approve(call.Id, call.Name, arguments, cancel))
             {
                 Finish(call, arguments, "The person didn't allow this.", true);
-                return;
+                return null;
             }
         }
 
@@ -294,9 +309,11 @@ internal sealed partial class LocalAgentLoop
             result = new AgentToolResult($"The tool failed: {ex.Message}", true);
         }
         int budget = Math.Max(2000, (options.ContextTokens > 0 ? options.ContextTokens : DEFAULT_WINDOW) * 4 / 8);
-        string output = LocalAgentTools.Cut(result.Text, budget);
+        string raw = string.IsNullOrEmpty(result.Text) && result.Images is { Count: > 0 } ? "Captured image." : result.Text;
+        string output = LocalAgentTools.Cut(raw, budget);
         say(LocalAgentProtocol.ToolDone(call.Id, output, result.IsError));
         conversation.Add(new AgentMessage("tool", output, null, call.Id, call.Name));
+        return result.IsError ? null : result.Images;
     }
 
     /// <summary>A call that wasn't run (or wasn't asked): its tool and tool_done lines, and the tool message with the text.</summary>

@@ -3,8 +3,8 @@ using System.Text.Json.Nodes;
 
 namespace Hex.Core;
 
-/// <summary>What a tool call came to: its text (the MCP result's text content joined) and whether it's an error.</summary>
-internal sealed record AgentToolResult(string Text, bool IsError);
+/// <summary>What a tool call came to: its text (the MCP result's text content joined), any returned images, and whether it's an error.</summary>
+internal sealed record AgentToolResult(string Text, bool IsError, IReadOnlyList<AgentImage>? Images = null);
 
 /// <summary>
 /// A small MCP client over a stream pair (JSON-RPC 2.0, one message a line, as Hex's MCP server and its bridge speak):
@@ -116,22 +116,34 @@ internal sealed class McpClient : IAsyncDisposable
 
             JsonNode? result = response["result"];
             var text = new StringBuilder();
+            List<AgentImage>? images = null;
             bool first = true;
             if (result?["content"] is JsonArray content)
             {
                 foreach (JsonNode? part in content)
                 {
-                    if (part?["type"]?.ToString() != "text")
-                        continue;
-                    if (!first)
-                        text.Append('\n');
-                    first = false;
-                    text.Append(part["text"]?.ToString() ?? "");
+                    string? type = part?["type"]?.ToString();
+                    if (type == "text")
+                    {
+                        if (!first)
+                            text.Append('\n');
+                        first = false;
+                        text.Append(part!["text"]?.ToString() ?? "");
+                    }
+                    else if (type == "image")
+                    {
+                        string? data = part!["data"]?.ToString();
+                        if (!string.IsNullOrWhiteSpace(data))
+                        {
+                            string? mime = part["mimeType"]?.ToString() ?? part["media_type"]?.ToString();
+                            (images ??= []).Add(new AgentImage(string.IsNullOrWhiteSpace(mime) ? "image/png" : mime, data));
+                        }
+                    }
                 }
             }
 
             bool isError = result?["isError"] is JsonValue v && v.TryGetValue(out bool flag) && flag;
-            return new AgentToolResult(text.ToString(), isError);
+            return new AgentToolResult(text.ToString(), isError, images);
         }
         finally
         {
@@ -211,6 +223,11 @@ internal static class LocalAgentTools
         "hex_edit", "hex_write", "hex_terminal_run", "hex_problems", "hex_plan_update", "hex_show_graphic"
     ];
 
+    private static readonly string[] VisionOrder =
+    [
+        "hex_screenshot", "hex_game_screenshot", "hex_debug_screenshot"
+    ];
+
     private static readonly HashSet<string> EditTools = new(StringComparer.Ordinal)
     {
         "hex_edit", "hex_write", "hex_edit_symbol", "hex_rename", "hex_notebook_edit", "hex_plan_update"
@@ -221,17 +238,17 @@ internal static class LocalAgentTools
         "hex_read", "hex_search", "hex_symbols", "hex_refs", "hex_files", "hex_skim", "hex_map",
         "hex_problems", "hex_diagnostics", "hex_plan_read", "hex_find_in_files", "hex_outline", "hex_definition",
         "hex_references", "hex_hover", "hex_symbol_info", "hex_calls", "hex_implementations", "hex_types", "hex_changes",
-        "hex_show_graphic"
+        "hex_show_graphic", "hex_screenshot", "hex_game_screenshot", "hex_debug_screenshot"
     };
 
     /// <summary>
     /// The tools a small model is given, of all the server has, in this order: reading and finding (hex_read,
     /// hex_search, hex_symbols, hex_refs, hex_files, hex_skim, hex_map), changing (hex_edit, hex_write), running
-    /// (hex_terminal_run), checking (hex_problems or hex_diagnostics), planning (hex_plan_update), and showing graphics.
-    /// Those the server
-    /// doesn't have are left out; nothing else is added.
+    /// (hex_terminal_run), checking (hex_problems or hex_diagnostics), planning (hex_plan_update), showing graphics,
+    /// and (when <paramref name="vision"/> is true) taking screenshots (hex_screenshot, hex_game_screenshot, hex_debug_screenshot).
+    /// Those the server doesn't have are left out; nothing else is added.
     /// </summary>
-    public static IReadOnlyList<ToolSpec> Choose(IReadOnlyList<ToolSpec> all)
+    public static IReadOnlyList<ToolSpec> Choose(IReadOnlyList<ToolSpec> all, bool vision = false)
     {
         var byName = new Dictionary<string, ToolSpec>(StringComparer.Ordinal);
         foreach (ToolSpec tool in all)
@@ -251,12 +268,22 @@ internal static class LocalAgentTools
                 chosen.Add(spec);
         }
 
+        if (vision)
+        {
+            foreach (string name in VisionOrder)
+            {
+                if (byName.TryGetValue(name, out ToolSpec? spec))
+                    chosen.Add(spec);
+            }
+        }
+
         return chosen;
     }
 
     private static readonly HashSet<string> ProfileReads = new(StringComparer.Ordinal)
     {
-        "hex_read", "hex_search", "hex_symbols", "hex_refs", "hex_files", "hex_skim", "hex_map"
+        "hex_read", "hex_search", "hex_symbols", "hex_refs", "hex_files", "hex_skim", "hex_map",
+        "hex_screenshot", "hex_game_screenshot", "hex_debug_screenshot"
     };
 
     /// <summary>The tools a profile gives of those chosen: write all, ask the reading ones only, minimal none.</summary>

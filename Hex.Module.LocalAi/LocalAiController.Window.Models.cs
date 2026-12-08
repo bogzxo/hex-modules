@@ -88,17 +88,18 @@ internal sealed partial class LocalAiController
         bool canChat = unknownCaps || (model.Caps & LocalModelCaps.Chat) != 0;
         bool onDisk = model.Source != LocalModelSource.Catalog;
 
+        bool llamaIncompatible = settings.EditPredictionsProvider == HexSettings.LLAMACPP && model.Gguf?.LlamaCppIncompatible == true;
         StackPanel assign = LinkActionRow(body);
         // The tick is the button's own role's, "pass-filled" on a button for a role this model doesn't have would say it does
         bool isPredict = roles.Predict?.Id == model.Id, isChat = roles.Chat?.Id == model.Id;
         Button predict = assign.Add(LinkButton(Said("local_ai.set_predict"), isPredict ? "pass-filled" : "circle-large-outline", () => LocalAiAssign(LocalAiRole.Predict, model)));
-        predict.Enabled = canPredict && onDisk;
+        predict.Enabled = canPredict && onDisk && !llamaIncompatible;
         predict.Selected = roles.Predict?.Id == model.Id;
-        predict.Tooltip = canPredict ? string.Empty : Said("local_ai.cant_predict");
+        predict.Tooltip = llamaIncompatible ? Said("local_ai.llama_incompatible") : canPredict ? string.Empty : Said("local_ai.cant_predict");
         Button chat = assign.Add(LinkButton(Said("local_ai.set_chat"), isChat ? "pass-filled" : "circle-large-outline", () => LocalAiAssign(LocalAiRole.Chat, model)));
-        chat.Enabled = canChat && onDisk;
+        chat.Enabled = canChat && onDisk && !llamaIncompatible;
         chat.Selected = roles.Chat?.Id == model.Id;
-        chat.Tooltip = canChat ? string.Empty : Said("local_ai.cant_chat");
+        chat.Tooltip = llamaIncompatible ? Said("local_ai.llama_incompatible") : canChat ? string.Empty : Said("local_ai.cant_chat");
 
         StackPanel other = LinkActionRow(body);
         other.Add(LinkButton(Said("local_ai.edit_preset"), "settings-gear", () =>

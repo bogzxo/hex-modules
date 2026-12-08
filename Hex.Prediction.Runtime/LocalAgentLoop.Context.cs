@@ -51,6 +51,24 @@ internal sealed partial class LocalAgentLoop
 
         if (EstimateTokens() > limit)
         {
+            var imageAt = new List<int>();
+            for (int i = 1; i < conversation.Count; i++)
+                if (conversation[i].Images is { Count: > 0 })
+                    imageAt.Add(i);
+            for (int k = 0; k < imageAt.Count - 2 && EstimateTokens() > limit; k++)
+            {
+                var m = conversation[imageAt[k]];
+                conversation[imageAt[k]] = m with
+                {
+                    Content = m.Content + (m.Content.Length > 0 ? "\n" : "") + "[earlier image dropped to save context]",
+                    Images = null
+                };
+                trimmed = true;
+            }
+        }
+
+        if (EstimateTokens() > limit)
+        {
             // The kept tail starts at a message that isn't a tool output, so no output loses the call it answers.
             int keepFrom = conversation.Count - 6;
             while (keepFrom < conversation.Count && keepFrom > 0 && conversation[keepFrom].Role == "tool")
@@ -158,6 +176,7 @@ internal sealed partial class LocalAgentLoop
             prompt.Append("Paths are relative to the folder, or absolute inside it.\n");
             prompt.Append("Make one tool call at a time. Keep your answers short.\n")
                 .Append(HexAgentProfiles.INLINE_GRAPHICS_RULES);
+            AppendScreenshotRules(prompt, tools);
             if (!nativeTools)
                 prompt.Append("\n\n").Append(ToolCallText.Describe(tools));
             return prompt.ToString();
@@ -172,8 +191,19 @@ internal sealed partial class LocalAgentLoop
             .Append(HexAgentProfiles.INLINE_GRAPHICS_RULES);
         if (tools.Any(tool => tool.Name == "hex_show_graphic"))
             prompt.Append(' ').Append(HexAgentProfiles.GRAPHICS_TOOL_RULES);
+        AppendScreenshotRules(prompt, tools);
         if (!nativeTools)
             prompt.Append("\n\n").Append(ToolCallText.Describe(tools));
         return prompt.ToString();
+    }
+
+    private static void AppendScreenshotRules(StringBuilder prompt, IReadOnlyList<ToolSpec> tools)
+    {
+        var shotTools = tools
+            .Where(tool => tool.Name is "hex_screenshot" or "hex_game_screenshot" or "hex_debug_screenshot")
+            .Select(tool => tool.Name)
+            .ToArray();
+        if (shotTools.Length > 0)
+            prompt.Append(" You can take and inspect screenshots directly using ").Append(string.Join(", ", shotTools)).Append('.');
     }
 }

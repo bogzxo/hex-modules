@@ -18,7 +18,7 @@ internal static class LocalModelPresets
             return Family.Zeta;
         if (key.Contains("mellum", StringComparison.Ordinal))
             return Family.Mellum;
-        if (key.Contains("qwen3.5", StringComparison.Ordinal) || key.Contains("qwen35", StringComparison.Ordinal))
+        if (key.Contains("qwen3.5", StringComparison.Ordinal) || key.Contains("qwen35", StringComparison.Ordinal) || key.Contains("qwythos", StringComparison.Ordinal))
             return Family.Qwen35;
         if (key.Contains("qwen2.5coder", StringComparison.Ordinal) || key.Contains("qwen25coder", StringComparison.Ordinal))
             return Family.Qwen25Coder;
@@ -50,11 +50,12 @@ internal static class LocalModelPresets
         int context = DefaultContext(model.Name + " " + (model.CatalogId ?? "") + " " + System.IO.Path.GetFileName(model.Path ?? ""), model.ContextMax, model.Gguf?.Architecture, zeta);
         bool moe = (model.Gguf?.ExpertCount ?? 0) > 1 || (model.CatalogId is { } id && LlamaCppModels.Find(id)?.MixtureOfExperts == true);
         string offload = moe && model.Fit is LocalModelFit.TooBig or LocalModelFit.Tight ? LlamaCppServerArgs.EXPERTS : LlamaCppServerArgs.AUTO;
+        bool mellumInstruct = family == Family.Mellum && (model.Name + " " + (model.CatalogId ?? "") + " " + System.IO.Path.GetFileName(model.Path ?? "")).Contains("instruct", StringComparison.OrdinalIgnoreCase);
         return family switch
         {
             Family.Zeta => new(context, 0.0, 1.0, 0, 0.0, 1.0, THINK_OFF, offload, ""),
             Family.Qwen35 => new(context, 0.7, 0.8, 20, 0.0, 1.0, THINK_MODEL, offload, ""),
-            Family.Mellum => new(context, 0.6, 0.95, 20, 0.0, 1.0, THINK_MODEL, offload, ""),
+            Family.Mellum => new(context, 0.6, 0.95, 20, 0.0, 1.0, mellumInstruct ? THINK_OFF : THINK_MODEL, offload, ""),
             Family.Qwen25Coder => new(context, 0.2, 0.9, 40, 0.05, 1.05, THINK_OFF, offload, ""),
             _ => new(context, 0.7, 0.9, 40, 0.05, 1.0, THINK_MODEL, offload, ""),
         };
@@ -62,7 +63,9 @@ internal static class LocalModelPresets
 
     // Where the sampling values of the profiles come from
     private const string QWEN35_CARD = "https://huggingface.co/Qwen/Qwen3.5-9B";
+    private const string QWYTHOS_CARD = "https://huggingface.co/empero-ai/Qwythos-9B-Claude-Mythos-5-1M";
     private const string MELLUM_CARD = "https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking";
+    private const string MELLUM_INSTRUCT_CARD = "https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct";
     private const string QWEN25_CONFIG = "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct/raw/main/generation_config.json";
     private const string HEX_DEFAULT = "Hex default";
 
@@ -85,19 +88,22 @@ internal static class LocalModelPresets
         string key = FamilyKey(family);
         LocalModelProfile Make(string id, string source, LocalModelPreset preset) =>
             new(id, $"local_ai_profiles.{id}_title", $"local_ai_profiles.{key}_{id}_desc", source, preset);
+        string modelTag = model.Name + " " + (model.CatalogId ?? "") + " " + System.IO.Path.GetFileName(model.Path ?? "");
+        string qwenCard = modelTag.Contains("qwythos", StringComparison.OrdinalIgnoreCase) ? QWYTHOS_CARD : QWEN35_CARD;
+        string mellumCard = modelTag.Contains("instruct", StringComparison.OrdinalIgnoreCase) ? MELLUM_INSTRUCT_CARD : MELLUM_CARD;
         return family switch
         {
             // Qwen's cards: non-thinking 0.7 / 0.8 / 20, thinking for precise coding 0.6 / 0.95 / 20
             Family.Qwen35 =>
             [
-                Make("recommended", QWEN35_CARD, basis),
-                Make("thinking", QWEN35_CARD, basis with { Temperature = 0.6, TopP = 0.95, TopK = 20, MinP = 0.0, RepeatPenalty = 1.0, Thinking = THINK_ON }),
+                Make("recommended", qwenCard, basis),
+                Make("thinking", qwenCard, basis with { Temperature = 0.6, TopP = 0.95, TopK = 20, MinP = 0.0, RepeatPenalty = 1.0, Thinking = THINK_ON }),
                 Make("precise", HEX_DEFAULT, basis with { Temperature = 0.2, TopP = 0.9, TopK = 20, MinP = 0.0, RepeatPenalty = 1.0, Thinking = THINK_OFF }),
             ],
-            // JetBrains' card: temperature 0.6, top_p 0.95, top_k 20, and it only thinks
+            // JetBrains' card: temperature 0.6, top_p 0.95, top_k 20
             Family.Mellum =>
             [
-                Make("recommended", MELLUM_CARD, basis with { Temperature = 0.6, TopP = 0.95, TopK = 20, MinP = 0.0, RepeatPenalty = 1.0 }),
+                Make("recommended", mellumCard, basis with { Temperature = 0.6, TopP = 0.95, TopK = 20, MinP = 0.0, RepeatPenalty = 1.0 }),
                 Make("fast", HEX_DEFAULT, basis with { Context = Math.Min(basis.Context, 16384), Temperature = 0.6, TopP = 0.95, TopK = 20, MinP = 0.0, RepeatPenalty = 1.0, Thinking = THINK_OFF }),
             ],
             Family.Zeta => [Make("recommended", HEX_DEFAULT, basis)],

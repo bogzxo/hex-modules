@@ -74,7 +74,7 @@ internal static class PredictionModels
 
         bool instruct = joined.Contains("instruct", StringComparison.Ordinal) || joined.Contains("chat", StringComparison.Ordinal) || HasWord(name, "it");
         bool code = IsCodeFamily(model);
-        if (joined.Contains("mellum", StringComparison.Ordinal) || joined.Contains("qwen3", StringComparison.Ordinal))
+        if (joined.Contains("mellum", StringComparison.Ordinal) || joined.Contains("qwen3", StringComparison.Ordinal) || joined.Contains("qwythos", StringComparison.Ordinal))
             return PredictionModelKind.FimAndInstruct;
         if (code)
             return instruct ? PredictionModelKind.FimAndInstruct : PredictionModelKind.Fim;

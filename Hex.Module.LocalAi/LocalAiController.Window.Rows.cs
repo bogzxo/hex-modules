@@ -29,7 +29,7 @@ internal sealed partial class LocalAiController
         new("offload", LocalAiPage.Presets), new("extra_args", LocalAiPage.Presets),
         new("invocation", LocalAiPage.Predictions), new("mode", LocalAiPage.Predictions), new("kind", LocalAiPage.Predictions), new("debounce", LocalAiPage.Predictions),
         new("renames", LocalAiPage.Predictions), new("far", LocalAiPage.Predictions), new("disabled_languages", LocalAiPage.Predictions),
-        new("engine_choice", LocalAiPage.Engine), new("engine_build", LocalAiPage.Engine), new("engine_folder", LocalAiPage.Engine), new("engine_port", LocalAiPage.Engine),
+        new("engine_choice", LocalAiPage.Engine), new("engine_build", LocalAiPage.Engine), new("engine_folder", LocalAiPage.Engine), new("engine_models_folder", LocalAiPage.Engine), new("engine_port", LocalAiPage.Engine),
         new("engine_autostart", LocalAiPage.Engine), new("engine_ollama_url", LocalAiPage.Engine), new("extra_args", LocalAiPage.Engine),
         new("exclude_globs", LocalAiPage.Privacy), new("link_chat_answers", LocalAiPage.Privacy), new("serve_predictions", LocalAiPage.Privacy),
         .. LocalAiGlossaryKeys.Select(key => new LocalAiRowDef(key, LocalAiPage.Glossary)),

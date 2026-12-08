@@ -34,9 +34,14 @@ internal sealed partial class LocalAiController
         LocalModel? selected = LocalAiSelectedModel(library);
 
         body.Add(LinkHeading(Said("local_ai.models_heading")));
+        DrawLocalAiHuggingFace(body);
         StackPanel bar = LinkActionRow(body);
         bar.Add(LinkButton(Said("local_ai.add_folder"), "folder-opened", PickLocalAiFolder)).Tooltip = Said("local_ai.add_folder_help");
+        Button moveAll = bar.Add(LinkButton(Said("local_ai.move_models"), "arrow-right", PickMoveModelsFolder));
+        moveAll.Tooltip = Said("local_ai.move_models_help");
+        moveAll.Enabled = Context.Work.Find(LLAMA_MOVE_WORK + "models") is null;
         bar.Add(LinkButton(Said("local_ai.refresh"), "refresh", () => _ = library.Refresh())).Tooltip = Said("local_ai.refresh_help");
+        LlamaWorkRow(body, LLAMA_MOVE_WORK + "models");
         body.Add(LinkLine(Said("local_ai.models_hint")));
         body.Add(LinkLine(Said("local_ai.models_in", ("folders", string.Join("  ·  ", library.Folders.Select(LocalAiPathText))))));
         if (library.Models.Count == 0)
@@ -63,6 +68,8 @@ internal sealed partial class LocalAiController
                 chips.Add(LocalAiBadge(Said("local_ai.cap_suggests"), UIBadgeTone.Neutral, Said("local_ai.cap_suggests_help")));
             if ((model.Caps & LocalModelCaps.Chat) != 0)
                 chips.Add(LocalAiBadge(Said("local_ai.cap_chats"), UIBadgeTone.Neutral, Said("local_ai.cap_chat_help")));
+            if ((model.Caps & LocalModelCaps.Vision) != 0)
+                chips.Add(LocalAiBadge(Said("local_ai.cap_vision"), UIBadgeTone.Success, Said("local_ai.cap_vision_help")));
             if (LocalAiFitBadge(model) is { } fit)
                 chips.Add(fit);
             LocalAiAddBadges(head, chips, LocalAiTextWidth(model.Name, 7.5f, 50) + LocalAiTextWidth(detail, 6.0f, 8) + 16);
@@ -104,8 +111,14 @@ internal sealed partial class LocalAiController
         if (model.Path is { } file)
         {
             other.Add(LinkButton(Said("local_ai.reveal"), "folder-opened", () => RevealLocalAiFile(file)));
+            bool canMoveOrDelete = model.Source is LocalModelSource.File or LocalModelSource.LmStudio && File.Exists(file);
+            string moveKey = LLAMA_MOVE_WORK + model.Id;
+            Button move = other.Add(LinkButton(Said("local_ai.move_model"), "arrow-right", () => PickMoveSingleModel(model)));
+            move.Enabled = canMoveOrDelete && Context.Work.Find(moveKey) is null;
+            move.Tooltip = Said("local_ai.move_model_help");
             Button delete = other.Add(LinkButton(Said("local_ai.delete"), "trash", () => ConfirmDeleteLocalAiModel(model)));
-            delete.Enabled = model.Source is LocalModelSource.File or LocalModelSource.LmStudio && File.Exists(file);
+            delete.Enabled = canMoveOrDelete;
+            LlamaWorkRow(body, moveKey);
         }
 
         // A recommended model not on the disk: its download, as the Work panel's item too
@@ -113,13 +126,39 @@ internal sealed partial class LocalAiController
         {
             string target = Path.Combine(settings.LlamaCppModelsInForce, catalog.File);
             bool going = Context.Work.Find(LLAMA_MODEL_WORK + catalog.Id) is not null;
+            long downloadTotal = catalog.Size + (catalog.HasMmproj ? catalog.MmprojSize : 0);
             StackPanel get = LinkActionRow(body);
-            Button download = get.Add(LinkButton(Said(File.Exists(target + ".part") ? "llamacpp.model_resume" : "llamacpp.model_download", ("size", (catalog.Size / 1e9).ToString("0.0", CultureInfo.InvariantCulture))),
+            Button download = get.Add(LinkButton(Said(File.Exists(target + ".part") ? "llamacpp.model_resume" : "llamacpp.model_download", ("size", (downloadTotal / 1e9).ToString("0.0", CultureInfo.InvariantCulture))),
                 "cloud-download", () => DownloadCatalogModel(catalog)));
             download.Primary = true;
             download.Enabled = !going;
+            if (catalog.OllamaName.Length > 0)
+            {
+                bool pulling = Context.Work.Find(OLLAMA_PULL_WORK + catalog.OllamaName) is not null;
+                Button pull = get.Add(LinkButton(Said("local_ai.hf_pull_ollama"), "cloud-download", () => PullOllamaModel(catalog.OllamaName)));
+                pull.Enabled = !pulling;
+                pull.Tooltip = $"ollama pull {catalog.OllamaName}";
+            }
             body.Add(LinkLine(Said("llamacpp.model_where", ("path", LocalAiPathText(target)), ("free", LlamaFree(settings.LlamaCppModelsInForce)))));
             LlamaWorkRow(body, LLAMA_MODEL_WORK + catalog.Id);
+            if (catalog.OllamaName.Length > 0)
+                LlamaWorkRow(body, OLLAMA_PULL_WORK + catalog.OllamaName);
+        }
+        // An already-installed multimodal catalog model whose vision projector (mmproj) hasn't been downloaded yet
+        else if (model.Source != LocalModelSource.Catalog && model.Path is { } installedFile && model.MmprojPath is null
+            && model.CatalogId is { } installedCatalogId && LlamaCppModels.Find(installedCatalogId) is { HasMmproj: true } visionCatalog)
+        {
+            string targetFolder = Path.GetDirectoryName(installedFile) ?? settings.LlamaCppModelsInForce;
+            string mmprojKey = LLAMA_MMPROJ_WORK + visionCatalog.Id;
+            bool going = Context.Work.Find(mmprojKey) is not null;
+            LocalAiNotice(body, "info", Said("local_ai.mmproj_missing", ("model", model.Name)));
+            StackPanel get = LinkActionRow(body);
+            Button download = get.Add(LinkButton(
+                Said("local_ai.mmproj_download", ("size", (visionCatalog.MmprojSize / 1e9).ToString("0.0", CultureInfo.InvariantCulture))),
+                "cloud-download", () => DownloadCatalogMmproj(visionCatalog, targetFolder)));
+            download.Primary = true;
+            download.Enabled = !going;
+            LlamaWorkRow(body, mmprojKey);
         }
 
         void Fact(string what, string said) => body.Add(LocalAiFact(Said("local_ai.fact_" + what), said));
@@ -128,6 +167,8 @@ internal sealed partial class LocalAiController
             : Said("local_ai.source_" + model.Source.ToString().ToLowerInvariant()));
         if (model.Path is { } path)
             Fact("path", LocalAiPathText(path));
+        if (model.MmprojPath is { } mmproj)
+            Fact("mmproj", LocalAiPathText(mmproj));
         // A fact nobody knows is left out rather than shown as "unknown"
         if ((model.Architecture ?? model.Gguf?.Architecture) is { Length: > 0 } architecture)
             Fact("architecture", architecture);

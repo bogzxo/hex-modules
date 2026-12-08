@@ -39,7 +39,7 @@ internal sealed class LocalAgentLines(TextWriter output)
 /// </summary>
 internal sealed class LocalAgentInputRouter : IDisposable
 {
-    private readonly Channel<string> messages = Channel.CreateUnbounded<string>();
+    private readonly Channel<LocalAgentInput.Message> messages = Channel.CreateUnbounded<LocalAgentInput.Message>();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> approvals = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource stop = new();
     private readonly Lock stopGate = new();
@@ -50,7 +50,7 @@ internal sealed class LocalAgentInputRouter : IDisposable
     public CancellationToken Stopped => stop.Token;
 
     /// <summary>The messages said, in order, ending when the input does.</summary>
-    public ChannelReader<string> Messages => messages.Reader;
+    public ChannelReader<LocalAgentInput.Message> Messages => messages.Reader;
 
     /// <summary>Reads lines until the input ends or a stop comes, routing each.</summary>
     public async Task ReadAsync(TextReader input)
@@ -82,7 +82,7 @@ internal sealed class LocalAgentInputRouter : IDisposable
         switch (LocalAgentProtocol.Read(line))
         {
             case LocalAgentInput.Message message:
-                messages.Writer.TryWrite(message.Text);
+                messages.Writer.TryWrite(message);
                 break;
             case LocalAgentInput.Approval approval:
                 Waiting(approval.Id).TrySetResult(approval.Allow);
@@ -283,11 +283,11 @@ internal static class LocalAgentProgram
     {
         try
         {
-            await foreach (string message in router.Messages.ReadAllAsync(cancel).ConfigureAwait(false))
+            await foreach (LocalAgentInput.Message message in router.Messages.ReadAllAsync(cancel).ConfigureAwait(false))
             {
                 try
                 {
-                    await loop.RunTurnAsync(message, cancel).ConfigureAwait(false);
+                    await loop.RunTurnAsync(message.Text, message.Images, cancel).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancel.IsCancellationRequested)
                 {

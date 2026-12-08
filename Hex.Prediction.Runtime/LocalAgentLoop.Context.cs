@@ -15,6 +15,8 @@ internal sealed partial class LocalAgentLoop
         foreach (var m in conversation)
         {
             chars += m.Content.Length;
+            if (m.Images is { Count: > 0 } images)
+                chars += (long)images.Count * 2048;
             if (m.Calls != null)
                 foreach (var c in m.Calls)
                     chars += c.Name.Length + c.ArgumentsJson.Length;
@@ -93,7 +95,11 @@ internal sealed partial class LocalAgentLoop
         for (int i = 1; i < keepFrom; i++)
         {
             var m = conversation[i];
-            ask.Add(m.Role == "tool" ? m with { Content = LocalAgentTools.Cut(m.Content, 2000) } : m);
+            ask.Add(m.Role == "tool"
+                ? m with { Content = LocalAgentTools.Cut(m.Content, 2000), Images = null }
+                : m.Images is { Count: > 0 }
+                    ? m with { Content = m.Content + (m.Content.Length > 0 ? "\n" : "") + $"[{m.Images.Count} attached image(s)]", Images = null }
+                    : m);
         }
         ask.Add(new AgentMessage("user", SUMMARISE));
 

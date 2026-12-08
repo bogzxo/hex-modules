@@ -50,12 +50,14 @@ internal sealed partial class LocalAiController
             body.Add(LinkHeading(Said("local_ai.simple_setup")));
             // With no setup the line has its own "Choose a setup…"; with one, "Change setup…" opens the gallery here
             DrawLocalAiSetupLine(body, heading: false, gallery: true);
+            StackPanel setupActions = LinkActionRow(body);
             if (LocalAiSetups.Find(settings.LocalAiSetup) is not null)
-                LinkActionRow(body).Add(LinkButton(Said("local_ai.setup_change"), "arrow-swap", () =>
+                setupActions.Add(LinkButton(Said("local_ai.setup_change"), "arrow-swap", () =>
                 {
                     localAiGallery = true;
                     RefreshLlamaSetup();
                 }));
+            setupActions.Add(LinkButton(Said("local_ai.browse_models"), "cloud-download", () => OpenLocalAiWindow("models")));
         }
 
         // 3. The features

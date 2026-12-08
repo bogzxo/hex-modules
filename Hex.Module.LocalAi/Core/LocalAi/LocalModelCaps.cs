@@ -14,6 +14,7 @@ internal static class LocalModelCapsOf
             if (info.TemplateThinking)
                 caps |= LocalModelCaps.Thinking;
         }
+        if (info.HasVision) caps |= LocalModelCaps.Vision;
         if (info.HasFimTokens) caps |= LocalModelCaps.Fim | LocalModelCaps.Predict;
         if (info.IsZeta)
         {

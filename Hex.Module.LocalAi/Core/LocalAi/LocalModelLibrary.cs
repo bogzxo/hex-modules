@@ -244,7 +244,7 @@ internal sealed partial class LocalModelLibrary
                 foreach (string file in files)
                 {
                     string name = System.IO.Path.GetFileName(file);
-                    if (name.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase))
+                    if (LocalModelProjectors.IsProjectorFile(name) || name.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase))
                         continue;
                     if (SplitPart().Match(name) is { Success: true } part && int.Parse(part.Groups[1].Value, CultureInfo.InvariantCulture) != 1)
                         continue;
@@ -286,14 +286,14 @@ internal sealed partial class LocalModelLibrary
                     changed = true;
                 }
             }
-            found.Add(FromFile(file, info.Length, gguf, memory));
+            found.Add(FromFile(file, info.Length, gguf, memory, Settings?.LlamaCppModelsInForce));
         }
         if (changed || cache.Prune(found.Select(model => model.Path!)))
             cache.Save(cachePath);
         return found;
     }
 
-    internal static LocalModel FromFile(string path, long bytes, GgufInfo? gguf, long memory)
+    internal static LocalModel FromFile(string path, long bytes, GgufInfo? gguf, long memory, string? modelsFolder = null)
     {
         string fileName = System.IO.Path.GetFileNameWithoutExtension(path);
         LlamaCppModel? catalog = LlamaCppModels.OfFile(path);
@@ -302,11 +302,14 @@ internal sealed partial class LocalModelLibrary
         LocalModelCaps caps = gguf is null ? CatalogCaps(catalog) : LocalModelCapsOf.From(gguf);
         if (caps == LocalModelCaps.None && catalog is not null)
             caps = CatalogCaps(catalog);
+        string? mmproj = LocalModelProjectors.Find(path, catalog, gguf, modelsFolder);
+        if (mmproj is not null)
+            caps |= LocalModelCaps.Vision;
         int? contextMax = gguf?.ContextLength;
         int context = LocalModelPresets.DefaultContext(name + " " + fileName, contextMax, gguf?.Architecture, gguf?.IsZeta ?? false);
         LocalModelFit fit = FitOf(bytes, gguf, context, memory);
         return new LocalModel(FileId(path), name, IsLmStudio(path) ? LocalModelSource.LmStudio : LocalModelSource.File, path, bytes, caps, contextMax,
-            LocalModelSize.Label(gguf?.SizeLabel, name, fileName), gguf?.Quant, catalog?.Id, fit, gguf, gguf?.Architecture);
+            LocalModelSize.Label(gguf?.SizeLabel, name, fileName), gguf?.Quant, catalog?.Id, fit, gguf, gguf?.Architecture, MmprojPath: mmproj);
     }
 
     internal static LocalModelCaps CatalogCaps(LlamaCppModel? model)
@@ -523,7 +526,7 @@ internal sealed class GgufCache
                     ["size"] = entry.Size, ["mtime"] = entry.Mtime, ["bytes"] = i.Bytes, ["arch"] = i.Architecture, ["name"] = i.Name,
                     ["size_label"] = i.SizeLabel, ["params"] = i.Parameters, ["file_type"] = i.FileType, ["quant"] = i.Quant,
                     ["context"] = i.ContextLength, ["layers"] = i.Layers, ["embedding"] = i.EmbeddingLength, ["head_kv"] = i.HeadCountKv,
-                    ["experts"] = i.ExpertCount, ["template"] = i.ChatTemplate, ["tools"] = i.TemplateTools, ["thinking"] = i.TemplateThinking, ["fim"] = i.HasFimTokens, ["zeta"] = i.IsZeta,
+                    ["experts"] = i.ExpertCount, ["template"] = i.ChatTemplate, ["tools"] = i.TemplateTools, ["thinking"] = i.TemplateThinking, ["fim"] = i.HasFimTokens, ["zeta"] = i.IsZeta, ["vision"] = i.HasVision,
                 };
             }
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
@@ -545,6 +548,6 @@ internal sealed class GgufCache
             thinking = thought.GetValue<bool>();
         return new GgufInfo(path, L(e["bytes"]) ?? 0, S(e["arch"]), S(e["name"]), S(e["size_label"]), L(e["params"]), I(e["file_type"]), S(e["quant"]),
             I(e["context"]), I(e["layers"]), I(e["embedding"]), I(e["head_kv"]), I(e["experts"]), head,
-            e["fim"]?.GetValue<bool>() ?? false, e["zeta"]?.GetValue<bool>() ?? false, tools, thinking);
+            e["fim"]?.GetValue<bool>() ?? false, e["zeta"]?.GetValue<bool>() ?? false, tools, thinking, e["vision"]?.GetValue<bool>() ?? false);
     }
 }

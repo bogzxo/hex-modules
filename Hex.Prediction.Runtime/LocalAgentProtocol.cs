@@ -31,10 +31,10 @@ internal sealed record LocalAgentOptions(
         $"LocalAgentOptions {{ Provider = {Provider}, Url = {LocalAgentProtocol.RedactUrl(Url)}, Model = {Model}, ApiKey = {(string.IsNullOrEmpty(ApiKey) ? ApiKey : "***")}, Tuning = {Tuning}, ContextTokens = {ContextTokens}, MaxTokens = {MaxTokens}, Approvals = {Approvals}, Folder = {Folder}, ChatId = {ChatId}, Session = {Session}, Profile = {Profile} }}";
 }
 
-/// <summary>What the agent reads from its stdin: a message to go on with, an approval's answer, or stop.</summary>
+/// <summary>What the agent reads from its stdin: a message to go on with (optionally with images), an approval's answer, or stop.</summary>
 internal abstract record LocalAgentInput
 {
-    public sealed record Message(string Text) : LocalAgentInput;
+    public sealed record Message(string Text, IReadOnlyList<AgentImage>? Images = null) : LocalAgentInput;
     public sealed record Approval(string Id, bool Allow) : LocalAgentInput;
     public sealed record Stop : LocalAgentInput;
 }
@@ -101,9 +101,28 @@ internal static class LocalAgentProtocol
             switch (type.GetString())
             {
                 case "message":
-                    return root.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
-                        ? new LocalAgentInput.Message(text.GetString() ?? "")
-                        : null;
+                {
+                    if (!root.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
+                        return null;
+                    List<AgentImage>? images = null;
+                    if (root.TryGetProperty("images", out var rawImages) && rawImages.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in rawImages.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.Object)
+                                continue;
+                            string? data = item.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
+                            if (string.IsNullOrEmpty(data))
+                                continue;
+                            string mediaType = item.TryGetProperty("media_type", out var mt) && mt.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(mt.GetString())
+                                ? mt.GetString()!
+                                : "image/png";
+                            string? path = item.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                            (images ??= []).Add(new AgentImage(mediaType, data, path));
+                        }
+                    }
+                    return new LocalAgentInput.Message(text.GetString() ?? "", images is { Count: > 0 } ? images : null);
+                }
                 case "approval":
                     if (!root.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
                         !root.TryGetProperty("allow", out var allow) || allow.ValueKind is not (JsonValueKind.True or JsonValueKind.False))

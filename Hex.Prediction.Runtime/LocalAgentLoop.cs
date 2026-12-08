@@ -80,9 +80,12 @@ internal sealed partial class LocalAgentLoop
     public IReadOnlyList<AgentMessage> Conversation => conversation;
 
     /// <summary>A turn: the person's message, then the model and its tools until it answers without a call, or the turn's limit.</summary>
-    public async Task RunTurnAsync(string message, CancellationToken cancel)
+    public Task RunTurnAsync(string message, CancellationToken cancel) => RunTurnAsync(message, null, cancel);
+
+    /// <summary>A turn with optional pasted/attached images.</summary>
+    public async Task RunTurnAsync(string message, IReadOnlyList<AgentImage>? images, CancellationToken cancel)
     {
-        if (message.Trim().Equals(COMPACT_COMMAND, StringComparison.OrdinalIgnoreCase))
+        if ((images is null || images.Count == 0) && message.Trim().Equals(COMPACT_COMMAND, StringComparison.OrdinalIgnoreCase))
         {
             try
             {
@@ -103,7 +106,7 @@ internal sealed partial class LocalAgentLoop
             return;
         }
 
-        conversation.Add(new AgentMessage("user", message));
+        conversation.Add(new AgentMessage("user", message, Images: images is { Count: > 0 } ? images : null));
         if (store != null)
         {
             session ??= store.NewSession();

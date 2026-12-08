@@ -14,7 +14,9 @@ namespace Hex.Module.LocalAi;
 // asking whether Ollama answers and what the card has in use.
 internal sealed partial class LocalAiController
 {
-    private const string LLAMA_BUILD_WORK = "llamacpp:build", LLAMA_MODEL_WORK = "llamacpp:model";
+    private const string LLAMA_BUILD_WORK = "llamacpp:build", LLAMA_MODEL_WORK = "llamacpp:model",
+        LLAMA_MMPROJ_WORK = "llamacpp:mmproj:", HF_DOWNLOAD_WORK = "localai:hf:", OLLAMA_PULL_WORK = "localai:ollama:",
+        LLAMA_MOVE_WORK = "localai:move:";
 
     private LlamaCppPlatform? llamaPlatform;
     private LlamaCppRelease? llamaRelease;
@@ -230,21 +232,37 @@ internal sealed partial class LocalAiController
         return File.Exists(path) && new FileInfo(path).Length == model.Size ? path : null;
     }
 
-    // A catalog model downloaded to the models folder, checked; the library is scanned again once it's there
+    // A catalog model downloaded to the models folder, checked (plus its vision projector when it has one); the library is scanned again once it's there
     private void DownloadCatalogModel(LlamaCppModel model, Action? done = null)
     {
-        string path = Path.Combine(settings.LlamaCppModelsInForce, model.File);
+        string folder = settings.LlamaCppModelsInForce;
+        string path = Path.Combine(folder, model.File);
+        string? mmprojPath = model.HasMmproj ? Path.Combine(folder, model.MmprojLocalName) : null;
+        long totalBytes = model.Size + (model.HasMmproj ? model.MmprojSize : 0);
         llamaWorkProblem = null;
         Context.Work.Start(LLAMA_MODEL_WORK + model.Id, Said("llamacpp.work_model", ("model", model.Title)), async work =>
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             long first = File.Exists(path + ".part") ? new FileInfo(path + ".part").Length : 0;
-            await LlamaCppDownload.File(model.Url, path, model.Size, model.Sha256, (have, total) =>
+            await LlamaCppDownload.File(model.Url, path, model.Size, model.Sha256, (have, _) =>
             {
                 double rate = (have - first) / Math.Max(1, clock.Elapsed.TotalSeconds) / 1e6;
-                LlamaReport(LLAMA_MODEL_WORK + model.Id, work, total > 0 ? (float)have / total : 0, Said("llamacpp.work_model_progress", ("model", model.Title), ("gb", (have / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
-                    ("of", (model.Size / 1e9).ToString("0.0", CultureInfo.InvariantCulture)), ("rate", rate.ToString("0", CultureInfo.InvariantCulture))));
+                LlamaReport(LLAMA_MODEL_WORK + model.Id, work, totalBytes > 0 ? (float)have / totalBytes : 0, Said("llamacpp.work_model_progress", ("model", model.Title), ("gb", (have / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                    ("of", (totalBytes / 1e9).ToString("0.0", CultureInfo.InvariantCulture)), ("rate", rate.ToString("0", CultureInfo.InvariantCulture))));
             }, work.Token).ConfigureAwait(false);
+            if (model.HasMmproj && mmprojPath is not null)
+            {
+                long projFirst = File.Exists(mmprojPath + ".part") ? new FileInfo(mmprojPath + ".part").Length : 0;
+                var projClock = System.Diagnostics.Stopwatch.StartNew();
+                await LlamaCppDownload.File(model.MmprojUrl, mmprojPath, model.MmprojSize > 0 ? model.MmprojSize : null,
+                    model.MmprojSha256.Length > 0 ? model.MmprojSha256 : null, (have, _) =>
+                {
+                    long combined = model.Size + have;
+                    double rate = (have - projFirst) / Math.Max(1, projClock.Elapsed.TotalSeconds) / 1e6;
+                    LlamaReport(LLAMA_MODEL_WORK + model.Id, work, totalBytes > 0 ? (float)combined / totalBytes : 0, Said("llamacpp.work_model_progress", ("model", model.Title), ("gb", (combined / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                        ("of", (totalBytes / 1e9).ToString("0.0", CultureInfo.InvariantCulture)), ("rate", rate.ToString("0", CultureInfo.InvariantCulture))));
+                }, work.Token).ConfigureAwait(false);
+            }
         }, item =>
         {
             if (item.State == WorkState.Succeeded)
@@ -261,6 +279,281 @@ internal sealed partial class LocalAiController
             RefreshLlamaSetup();
         });
         RefreshLlamaSetup();
+    }
+
+    // Downloads just the vision projector (mmproj) for an already-installed catalog model, then refreshes the library
+    private void DownloadCatalogMmproj(LlamaCppModel model, string targetFolder, Action? done = null)
+    {
+        if (!model.HasMmproj)
+            return;
+        string key = LLAMA_MMPROJ_WORK + model.Id;
+        string path = Path.Combine(targetFolder, model.MmprojLocalName);
+        llamaWorkProblem = null;
+        Context.Work.Start(key, Said("local_ai.work_mmproj", ("model", model.Title)), async work =>
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            long first = File.Exists(path + ".part") ? new FileInfo(path + ".part").Length : 0;
+            await LlamaCppDownload.File(model.MmprojUrl, path, model.MmprojSize > 0 ? model.MmprojSize : null,
+                model.MmprojSha256.Length > 0 ? model.MmprojSha256 : null, (have, total) =>
+            {
+                long denom = total > 0 ? total : model.MmprojSize;
+                double rate = (have - first) / Math.Max(1, clock.Elapsed.TotalSeconds) / 1e6;
+                LlamaReport(key, work, denom > 0 ? (float)have / denom : 0, Said("llamacpp.work_model_progress", ("model", model.Title + " vision"), ("gb", (have / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                    ("of", (denom / 1e9).ToString("0.0", CultureInfo.InvariantCulture)), ("rate", rate.ToString("0", CultureInfo.InvariantCulture))));
+            }, work.Token).ConfigureAwait(false);
+        }, item =>
+        {
+            if (item.State == WorkState.Succeeded)
+            {
+                Say(Said("local_ai.mmproj_done", ("model", model.Title)));
+                _ = LocalModelLibrary.Shared.Refresh().ContinueWith(_ => PostLink(() =>
+                {
+                    done?.Invoke();
+                    RefreshLlamaSetup();
+                }), TaskScheduler.Default);
+            }
+            else if (item.State == WorkState.Failed)
+                (llamaWorkProblem, llamaWorkProblemOf) = (item.Error, key);
+            RefreshLlamaSetup();
+        });
+        RefreshLlamaSetup();
+    }
+
+    // Downloads a model selected from the Hugging Face URL browser (all split parts plus its vision projector when present)
+    private void DownloadHuggingFaceOption(HuggingFaceInstallOption option)
+    {
+        if (option.Kind == HuggingFaceOptionKind.Ollama && option.OllamaModel is { Length: > 0 } ollamaTag)
+        {
+            PullOllamaModel(ollamaTag);
+            return;
+        }
+        if (option.Parts.Count == 0)
+            return;
+
+        string key = HF_DOWNLOAD_WORK + option.Id;
+        string folder = settings.LlamaCppModelsInForce;
+        var files = new List<HuggingFaceFilePart>(option.Parts);
+        if (option.Projector is { } projector)
+            files.Add(projector);
+        long grandTotal = files.Sum(f => f.Size);
+        llamaWorkProblem = null;
+
+        Context.Work.Start(key, Said("llamacpp.work_model", ("model", option.Title)), async work =>
+        {
+            long completedBefore = 0;
+            foreach (HuggingFaceFilePart part in files)
+            {
+                string dest = Path.Combine(folder, part.LocalFileName);
+                long first = File.Exists(dest + ".part") ? new FileInfo(dest + ".part").Length : 0;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                long before = completedBefore;
+                await LlamaCppDownload.File(part.Url, dest, part.Size > 0 ? part.Size : null,
+                    !string.IsNullOrEmpty(part.Sha256) ? part.Sha256 : null, (have, total) =>
+                {
+                    long doneNow = before + have;
+                    long denom = grandTotal > 0 ? grandTotal : (total > 0 ? before + total : 0);
+                    double rate = (have - first) / Math.Max(1, clock.Elapsed.TotalSeconds) / 1e6;
+                    LlamaReport(key, work, denom > 0 ? (float)doneNow / denom : 0, Said("llamacpp.work_model_progress", ("model", part.LocalFileName),
+                        ("gb", (doneNow / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                        ("of", (denom / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                        ("rate", rate.ToString("0", CultureInfo.InvariantCulture))));
+                }, work.Token).ConfigureAwait(false);
+                completedBefore += part.Size > 0 ? part.Size : (File.Exists(dest) ? new FileInfo(dest).Length : 0);
+            }
+        }, item =>
+        {
+            if (item.State == WorkState.Succeeded)
+            {
+                Say(Said("llamacpp.model_done", ("model", option.Title)));
+                string firstFile = Path.Combine(folder, option.Parts[0].LocalFileName);
+                _ = LocalModelLibrary.Shared.Refresh().ContinueWith(_ => PostLink(() =>
+                {
+                    if (File.Exists(firstFile))
+                        localAiSelected = LocalModelLibrary.FileId(firstFile);
+                    RefreshLlamaSetup();
+                }), TaskScheduler.Default);
+            }
+            else if (item.State == WorkState.Failed)
+                (llamaWorkProblem, llamaWorkProblemOf) = (item.Error, key);
+            RefreshLlamaSetup();
+        });
+        RefreshLlamaSetup();
+    }
+
+    // Pulls an Ollama model natively through /api/pull, showing live progress and refreshing the library when finished
+    private void PullOllamaModel(string modelName, Action? done = null)
+    {
+        string key = OLLAMA_PULL_WORK + modelName;
+        string url = settings.LocalAiEngine == HexSettings.LOCAL_AI_OLLAMA || settings.EditPredictionsProvider == "ollama"
+            ? settings.EditPredictionsApiUrl
+            : HexSettings.OLLAMA_URL;
+        llamaWorkProblem = null;
+        Context.Work.Start(key, Said("local_ai.work_ollama_pull", ("model", modelName)), async work =>
+        {
+            await OllamaPull.PullAsync(url, modelName, (status, completed, total) =>
+            {
+                float frac = total > 0 ? Math.Clamp((float)completed / total, 0f, 1f) : 0f;
+                string line = total > 0
+                    ? Said("local_ai.ollama_pull_progress", ("model", modelName), ("status", status),
+                        ("gb", (completed / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                        ("of", (total / 1e9).ToString("0.0", CultureInfo.InvariantCulture)))
+                    : $"{modelName}: {status}";
+                LlamaReport(key, work, frac, line);
+            }, work.Token).ConfigureAwait(false);
+        }, item =>
+        {
+            if (item.State == WorkState.Succeeded)
+            {
+                Say(Said("local_ai.ollama_pull_done", ("model", modelName)));
+                LocalModelLibrary.Shared.OllamaEnabled = true;
+                _ = LocalModelLibrary.Shared.Refresh().ContinueWith(_ => PostLink(() =>
+                {
+                    localAiSelected = "ollama:" + modelName;
+                    done?.Invoke();
+                    RefreshLlamaSetup();
+                }), TaskScheduler.Default);
+            }
+            else if (item.State == WorkState.Failed)
+                (llamaWorkProblem, llamaWorkProblemOf) = (item.Error, key);
+            RefreshLlamaSetup();
+        });
+        RefreshLlamaSetup();
+    }
+
+    // ---- Moving llama.cpp, models folder, or individual models to custom folders ----
+
+    private void PickMoveLlamaCppFolder()
+    {
+        string current = settings.LlamaCppFolderInForce;
+        string start = Directory.Exists(current) ? current : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Context.Windows.Pick(HexDialogs.PickFolder(start, Context.Windows.DialogHost), chosen =>
+        {
+            if (string.IsNullOrWhiteSpace(chosen))
+                return;
+            LocalAiMovePlan plan = LocalAiStorageMover.PlanMoveLlamaCpp(current, chosen, settings.LlamaCppModelsInForce);
+            if (!plan.Ok)
+            {
+                Say(plan.Error!, error: true);
+                return;
+            }
+            string workKey = LLAMA_MOVE_WORK + "llamacpp";
+            string detail = plan.Items.Count > 0
+                ? Said("local_ai.move_llamacpp_text", ("count", plan.Items.Count.ToString(CultureInfo.InvariantCulture)),
+                    ("size", LocalAiSetupFlow.SizeText(plan.TotalBytes)), ("from", LocalAiPathText(plan.SourceFolder)), ("to", LocalAiPathText(plan.DestinationFolder)))
+                : Said("local_ai.move_empty_text", ("to", LocalAiPathText(plan.DestinationFolder)));
+            ConfirmAndRunMove(workKey, Said("local_ai.move_llamacpp_title"), detail, plan, () =>
+            {
+                LocalAiStorageMover.RewriteLlamaCppSettings(settings, plan.SourceFolder, plan.DestinationFolder);
+                SaveSettings();
+                Say(Said("local_ai.move_llamacpp_done", ("to", LocalAiPathText(plan.DestinationFolder))));
+            });
+        });
+    }
+
+    private void PickMoveModelsFolder()
+    {
+        string current = settings.LlamaCppModelsInForce;
+        string start = Directory.Exists(current) ? current : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Context.Windows.Pick(HexDialogs.PickFolder(start, Context.Windows.DialogHost), chosen =>
+        {
+            if (string.IsNullOrWhiteSpace(chosen))
+                return;
+            LocalAiMovePlan plan = LocalAiStorageMover.PlanMoveModelsFolder(current, chosen);
+            if (!plan.Ok)
+            {
+                Say(plan.Error!, error: true);
+                return;
+            }
+            string workKey = LLAMA_MOVE_WORK + "models";
+            string detail = plan.Items.Count > 0
+                ? Said("local_ai.move_models_text", ("count", plan.Items.Count.ToString(CultureInfo.InvariantCulture)),
+                    ("size", LocalAiSetupFlow.SizeText(plan.TotalBytes)), ("from", LocalAiPathText(plan.SourceFolder)), ("to", LocalAiPathText(plan.DestinationFolder)))
+                : Said("local_ai.move_empty_text", ("to", LocalAiPathText(plan.DestinationFolder)));
+            ConfirmAndRunMove(workKey, Said("local_ai.move_models_title"), detail, plan, () =>
+            {
+                LocalAiStorageMover.RewriteModelsFolderSettings(settings, plan.SourceFolder, plan.DestinationFolder);
+                SaveSettings();
+                Say(Said("local_ai.move_models_done", ("to", LocalAiPathText(plan.DestinationFolder))));
+            });
+        });
+    }
+
+    private void PickMoveSingleModel(LocalModel model)
+    {
+        if (model.Path is not { Length: > 0 } modelPath || !File.Exists(modelPath))
+            return;
+        string currentDir = Path.GetDirectoryName(modelPath) ?? settings.LlamaCppModelsInForce;
+        Context.Windows.Pick(HexDialogs.PickFolder(currentDir, Context.Windows.DialogHost), chosen =>
+        {
+            if (string.IsNullOrWhiteSpace(chosen))
+                return;
+            LocalAiMovePlan plan = LocalAiStorageMover.PlanMoveModel(modelPath, chosen, settings.LlamaCppModelsInForce);
+            if (!plan.Ok)
+            {
+                Say(plan.Error!, error: true);
+                return;
+            }
+            string workKey = LLAMA_MOVE_WORK + model.Id;
+            string newPath = Path.Combine(plan.DestinationFolder, Path.GetFileName(modelPath));
+            string detail = Said("local_ai.move_model_text",
+                ("model", model.Name),
+                ("count", plan.Items.Count.ToString(CultureInfo.InvariantCulture)),
+                ("size", LocalAiSetupFlow.SizeText(plan.TotalBytes)),
+                ("to", LocalAiPathText(plan.DestinationFolder)));
+            ConfirmAndRunMove(workKey, Said("local_ai.move_model_title", ("model", model.Name)), detail, plan, () =>
+            {
+                LocalAiStorageMover.RewriteSingleModelSettings(settings, modelPath, newPath);
+                SaveSettings();
+                localAiSelected = LocalModelLibrary.FileId(newPath);
+                Say(Said("local_ai.move_model_done", ("model", model.Name), ("to", LocalAiPathText(plan.DestinationFolder))));
+            });
+        });
+    }
+
+    private void ConfirmAndRunMove(string workKey, string title, string message, LocalAiMovePlan plan, Action onMoved)
+    {
+        UIDialog.Show(chrome, title, message,
+            new DialogChoice(Said("local_ai.move_go"), () =>
+            {
+                bool wasRunning = llamaServer is { State: LlamaCppServerState.Ready or LlamaCppServerState.Starting, Adopted: false };
+                if (wasRunning)
+                    llamaServer!.Stop();
+                llamaWorkProblem = null;
+                Context.Work.Start(workKey, title, async work =>
+                {
+                    await LocalAiStorageMover.ExecuteAsync(plan, (fileName, done, total) =>
+                    {
+                        float frac = total > 0 ? Math.Clamp((float)done / total, 0f, 1f) : 1f;
+                        string line = total > 0
+                            ? Said("local_ai.move_progress", ("file", fileName),
+                                ("gb", (done / 1e9).ToString("0.0", CultureInfo.InvariantCulture)),
+                                ("of", (total / 1e9).ToString("0.0", CultureInfo.InvariantCulture)))
+                            : fileName;
+                        LlamaReport(workKey, work, frac, line);
+                    }, work.Token).ConfigureAwait(false);
+                }, item =>
+                {
+                    if (item.State == WorkState.Succeeded)
+                    {
+                        onMoved();
+                        _ = LocalModelLibrary.Shared.Refresh().ContinueWith(_ => PostLink(() =>
+                        {
+                            if (wasRunning && settings.LlamaCppConfig is not null)
+                                StartLlamaServer(byHand: llamaByHand);
+                            RefreshLlamaSetup();
+                        }), TaskScheduler.Default);
+                    }
+                    else if (item.State == WorkState.Failed)
+                    {
+                        (llamaWorkProblem, llamaWorkProblemOf) = (item.Error, workKey);
+                        if (wasRunning && settings.LlamaCppConfig is not null)
+                            StartLlamaServer(byHand: llamaByHand);
+                    }
+                    RefreshLlamaSetup();
+                });
+                RefreshLlamaSetup();
+            }),
+            new DialogChoice(Said("llamacpp.cancel")));
     }
 
     // A piece of work's bar and what it says, written by the tick; what went wrong once it's over
@@ -282,7 +575,34 @@ internal sealed partial class LocalAiController
             body.Add(LinkLine("$(error) " + why));
     }
 
-    private bool AnyModelWork() => LlamaCppModels.All.Any(model => Context.Work.Find(LLAMA_MODEL_WORK + model.Id) is not null);
+    private IEnumerable<string> ActiveModelWorkKeys()
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (LlamaCppModel model in LlamaCppModels.All)
+        {
+            string mKey = LLAMA_MODEL_WORK + model.Id;
+            if (Context.Work.Find(mKey) is not null && seen.Add(mKey))
+                yield return mKey;
+            string pKey = LLAMA_MMPROJ_WORK + model.Id;
+            if (Context.Work.Find(pKey) is not null && seen.Add(pKey))
+                yield return pKey;
+            if (model.OllamaName.Length > 0)
+            {
+                string oKey = OLLAMA_PULL_WORK + model.OllamaName;
+                if (Context.Work.Find(oKey) is not null && seen.Add(oKey))
+                    yield return oKey;
+            }
+        }
+        foreach (string key in llamaWorkSaid.Keys)
+        {
+            if ((key.StartsWith(HF_DOWNLOAD_WORK, StringComparison.Ordinal) || key.StartsWith(OLLAMA_PULL_WORK, StringComparison.Ordinal)
+                || key.StartsWith(LLAMA_MMPROJ_WORK, StringComparison.Ordinal) || key.StartsWith(LLAMA_MOVE_WORK, StringComparison.Ordinal))
+                && Context.Work.Find(key) is not null && seen.Add(key))
+                yield return key;
+        }
+    }
+
+    private bool AnyModelWork() => ActiveModelWorkKeys().Any();
 
     // The model asked to write a few lines, timed
     private void MeasureLlama()
@@ -343,7 +663,8 @@ internal sealed partial class LocalAiController
         AdvanceLocalAiRun();
         if (localAiWindow is null)
             return;
-        if (localAiDirty && !LocalAiEditing())
+        int widthNow = (int)MathF.Round(localAiWindow.Size.X);
+        if ((localAiDirty || (localAiWidthDrawn > 0 && Math.Abs(widthNow - localAiWidthDrawn) >= 4)) && !LocalAiEditing())
             RefreshLlamaSetup();
         PollLocalAiVram();
         // The models folder or the extra folders changed in the settings: scan again, so the lists aren't of the old folders

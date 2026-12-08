@@ -11,11 +11,14 @@ internal sealed record ToolSpec(string Name, string Description, string Paramete
 /// <summary>A tool call the model made: its id (the server's, or made up when it has none), the tool's name, its arguments as JSON text.</summary>
 internal sealed record ToolCall(string Id, string Name, string ArgumentsJson);
 
+/// <summary>An image attached to a conversation message (pasted into the Agents panel), encoded as base64 with its MIME type and optional source file path.</summary>
+internal sealed record AgentImage(string MediaType, string Data, string? Path = null);
+
 /// <summary>
 /// A message of the agent's conversation: system, user, assistant (with the tool calls it made, if any) or tool (the
-/// output of the call with CallId, and the tool's Name).
+/// output of the call with CallId, and the tool's Name), and optional images attached to user turns.
 /// </summary>
-internal sealed record AgentMessage(string Role, string Content, IReadOnlyList<ToolCall>? Calls = null, string? CallId = null, string? Name = null);
+internal sealed record AgentMessage(string Role, string Content, IReadOnlyList<ToolCall>? Calls = null, string? CallId = null, string? Name = null, IReadOnlyList<AgentImage>? Images = null);
 
 /// <summary>A piece of the model's streamed answer: text, thinking, a whole tool call, how many tokens it took, or its end.</summary>
 internal abstract record AgentDelta
@@ -93,9 +96,22 @@ internal abstract class ServerAgentChat(HttpClient http, Uri api, string model) 
         string known = api + "|" + model;
         if (tools.Count == 0)
         {
-            await foreach (AgentDelta delta in Stream(messages, tools, cancel).ConfigureAwait(false))
-                yield return delta;
-            yield break;
+            await using IAsyncEnumerator<AgentDelta> plainDeltas = Stream(messages, tools, cancel).GetAsyncEnumerator(cancel);
+            while (true)
+            {
+                bool more;
+                try
+                {
+                    more = await plainDeltas.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch (PredictionException e) when (RefusedImages(e, messages))
+                {
+                    throw VisionMissing();
+                }
+                if (!more)
+                    yield break;
+                yield return plainDeltas.Current;
+            }
         }
 
         bool fallback = refused.ContainsKey(known);
@@ -109,6 +125,10 @@ internal abstract class ServerAgentChat(HttpClient http, Uri api, string model) 
                 try
                 {
                     more = await deltas.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch (PredictionException e) when (!started && RefusedImages(e, messages))
+                {
+                    throw VisionMissing();
                 }
                 catch (PredictionException e) when (!started && RefusedTools(e))
                 {
@@ -162,6 +182,22 @@ internal abstract class ServerAgentChat(HttpClient http, Uri api, string model) 
             message = message[host.Length..];
         return message.Contains("tool", StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool RefusedImages(PredictionException e, IReadOnlyList<AgentMessage> messages)
+    {
+        if (e.Status != PredictionStatus.BadAnswer || !messages.Any(m => m.Images is { Count: > 0 }))
+            return false;
+        string msg = e.Message;
+        return msg.Contains("image input is not supported", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("mmproj", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("does not support vision", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("missing vision", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("multimodal", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static PredictionException VisionMissing() =>
+        new(PredictionStatus.BadAnswer,
+            "This local model doesn't have vision enabled yet (its mmproj vision projector isn't loaded, or it is a text-only model). Open Local AI → Models to download its vision projector or pick a vision-capable model.");
 
     /// <summary>One request and its answer as it comes, with the tools natively when there are any.</summary>
     protected abstract IAsyncEnumerable<AgentDelta> Stream(IReadOnlyList<AgentMessage> messages, IReadOnlyList<ToolSpec> tools, CancellationToken cancel);

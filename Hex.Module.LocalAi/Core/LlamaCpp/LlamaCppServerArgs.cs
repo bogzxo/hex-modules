@@ -73,6 +73,9 @@ internal static class LlamaCppServerArgs
                 break;
         }
 
+        if (config.MmprojOf(config.Alias) is { Length: > 0 } mmproj)
+            args.AddRange(["--mmproj", mmproj]);
+
         args.AddRange(Split(config.Extra));
         return args;
     }
@@ -112,6 +115,8 @@ internal static class LlamaCppServerArgs
         LocalModelPreset? preset = config.PresetOf(alias);
         string context = (preset?.Context ?? config.Context).ToString(CultureInfo.InvariantCulture);
         text.Append($"\n[{Section(alias)}]\nmodel = {OneLine(file)}\nc = {context}\nload-on-startup = {(startup ? "true" : "false")}\n");
+        if (config.MmprojOf(alias) is { Length: > 0 } mmproj)
+            text.Append($"mmproj = {OneLine(mmproj)}\n");
         if (preset is null)
             return;
         text.Append($"temp = {Number(preset.Temperature)}\ntop-p = {Number(preset.TopP)}\ntop-k = {preset.TopK.ToString(CultureInfo.InvariantCulture)}\n");

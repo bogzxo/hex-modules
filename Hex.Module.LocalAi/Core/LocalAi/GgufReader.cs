@@ -62,7 +62,7 @@ internal static partial class GgufReader
         public long? Parameters;
         public int? FileType;
         public readonly Dictionary<string, long> Numbers = new();
-        public bool HeaderRead, FimTokenSeen, FimIdSeen, MarkerSeen;
+        public bool HeaderRead, FimTokenSeen, FimIdSeen, MarkerSeen, VisionSeen;
     }
 
     private static bool Parse(Source s, State st)
@@ -97,6 +97,10 @@ internal static partial class GgufReader
 
             if (key == "general.parameter_count") { if (s.TryNumber(type, out long p)) st.Parameters = p; else s.SkipValue(type); continue; }
             if (key == "general.file_type") { if (s.TryNumber(type, out long f)) st.FileType = (int)Math.Clamp(f, int.MinValue, int.MaxValue); else s.SkipValue(type); continue; }
+
+            if (key.StartsWith("clip.", StringComparison.Ordinal) || key.StartsWith("vision.", StringComparison.Ordinal)
+                || key.Contains(".vision.", StringComparison.Ordinal))
+                st.VisionSeen = true;
 
             if (key.EndsWith(".context_length", StringComparison.Ordinal) || key.EndsWith(".block_count", StringComparison.Ordinal)
                 || key.EndsWith(".embedding_length", StringComparison.Ordinal) || key.EndsWith(".expert_count", StringComparison.Ordinal))
@@ -168,7 +172,7 @@ internal static partial class GgufReader
         (string? head, bool tools, bool thinking) = Digest(st.ChatTemplate);
         return new GgufInfo(path, bytes, arch, st.Name, st.SizeLabel, st.Parameters, st.FileType, quant,
             Arch(".context_length"), Arch(".block_count"), Arch(".embedding_length"), Arch(".attention.head_count_kv"), Arch(".expert_count"),
-            head, st.FimTokenSeen || st.FimIdSeen, zeta, tools, thinking);
+            head, st.FimTokenSeen || st.FimIdSeen, zeta, tools, thinking, st.VisionSeen);
     }
 
     /// <summary>A chat template as it's kept: its first lines (what the model's details show), and whether it mentions tools and thinking. Null head for no template.</summary>

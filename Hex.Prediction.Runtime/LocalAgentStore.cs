@@ -42,6 +42,21 @@ internal sealed class LocalAgentStore(string folder)
                     writer.WriteString("callId", m.CallId);
                 if (m.Name != null)
                     writer.WriteString("name", m.Name);
+                if (m.Images is { Count: > 0 })
+                {
+                    writer.WriteStartArray("images");
+                    foreach (var img in m.Images)
+                    {
+                        writer.WriteStartObject();
+                        writer.WriteString("mediaType", img.MediaType);
+                        if (!string.IsNullOrEmpty(img.Path))
+                            writer.WriteString("path", img.Path);
+                        else if (!string.IsNullOrEmpty(img.Data))
+                            writer.WriteString("data", img.Data);
+                        writer.WriteEndObject();
+                    }
+                    writer.WriteEndArray();
+                }
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
@@ -74,7 +89,24 @@ internal sealed class LocalAgentStore(string folder)
                     foreach (var c in array.EnumerateArray())
                         calls.Add(new ToolCall(Str(c, "id") ?? "", Str(c, "name") ?? "", Str(c, "arguments") ?? "{}"));
                 }
-                result.Add(new AgentMessage(Str(e, "role") ?? "user", Str(e, "content") ?? "", calls, Str(e, "callId"), Str(e, "name")));
+                List<AgentImage>? images = null;
+                if (e.TryGetProperty("images", out var imgArray) && imgArray.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var img in imgArray.EnumerateArray())
+                    {
+                        string mediaType = Str(img, "mediaType") ?? "image/png";
+                        string? imgPath = Str(img, "path");
+                        string? data = Str(img, "data");
+                        if (string.IsNullOrEmpty(data) && !string.IsNullOrEmpty(imgPath) && File.Exists(imgPath))
+                        {
+                            try { data = Convert.ToBase64String(File.ReadAllBytes(imgPath)); }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                        }
+                        if (!string.IsNullOrEmpty(data))
+                            (images ??= []).Add(new AgentImage(mediaType, data, imgPath));
+                    }
+                }
+                result.Add(new AgentMessage(Str(e, "role") ?? "user", Str(e, "content") ?? "", calls, Str(e, "callId"), Str(e, "name"), images));
             }
             return result;
         }

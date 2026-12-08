@@ -189,7 +189,32 @@ internal sealed class OpenAiAgentChat(HttpClient server, Uri address, string nam
         {
             writer.WriteStartObject();
             writer.WriteString("role", turn.Role);
-            writer.WriteString("content", turn.Content);
+            if (turn.Images is { Count: > 0 } images)
+            {
+                writer.WriteStartArray("content");
+                foreach (AgentImage image in images)
+                {
+                    if (string.IsNullOrEmpty(image.Data))
+                        continue;
+                    string mime = string.IsNullOrWhiteSpace(image.MediaType) ? "image/png" : image.MediaType;
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "image_url");
+                    writer.WriteStartObject("image_url");
+                    writer.WriteString("url", $"data:{mime};base64,{image.Data}");
+                    writer.WriteEndObject();
+                    writer.WriteEndObject();
+                }
+                if (turn.Content.Length > 0)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "text");
+                    writer.WriteString("text", turn.Content);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
+            else
+                writer.WriteString("content", turn.Content);
             if (turn.Role == "tool" && turn.CallId is not null)
                 writer.WriteString("tool_call_id", turn.CallId);
             if (turn.Role == "assistant" && turn.Calls is { Count: > 0 } calls)
@@ -347,6 +372,16 @@ internal sealed class OllamaAgentChat(HttpClient server, Uri address, string nam
             writer.WriteStartObject();
             writer.WriteString("role", turn.Role);
             writer.WriteString("content", turn.Content);
+            if (turn.Images is { Count: > 0 } images)
+            {
+                writer.WriteStartArray("images");
+                foreach (AgentImage image in images)
+                {
+                    if (!string.IsNullOrEmpty(image.Data))
+                        writer.WriteStringValue(image.Data);
+                }
+                writer.WriteEndArray();
+            }
             if (turn.Role == "tool" && turn.Name is not null)
                 writer.WriteString("tool_name", turn.Name);
             if (turn.Role == "assistant" && turn.Calls is { Count: > 0 } calls)

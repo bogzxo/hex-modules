@@ -230,7 +230,7 @@ internal static class LocalAiHelp
         "feature_predictions", "feature_edit", "feature_agent", "feature_linkchat",
         "role_predict", "role_chat", "model_library", "model_fit", "model_folders", "favourites",
         "profile", "context", "temperature", "top_p", "top_k", "min_p", "repeat_penalty", "thinking", "offload", "extra_args",
-        "engine_choice", "engine_build", "engine_backend", "engine_folder", "engine_port", "engine_autostart", "engine_ollama_url",
+        "engine_choice", "engine_build", "engine_backend", "engine_folder", "engine_models_folder", "engine_port", "engine_autostart", "engine_ollama_url",
         "invocation", "mode", "kind", "debounce", "max_tokens", "renames", "far", "disabled_languages",
         "exclude_globs", "link_chat_answers", "serve_predictions",
         "time_it", "server_log", "router_models", "graphics_memory",

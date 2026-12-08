@@ -94,7 +94,36 @@ internal sealed partial class LocalAiController
         float freeWidth = LocalAiTextWidth(freeText, 6.5f, 8);
         folder.Add(new Label { Text = UIRichText.Literal(freeText), TextScale = LINK_SMALL, Dim = true, Size = new Vector2(freeWidth, LINK_ROW), Align = Origin.Left, Anchor = Origin.Left, Pivot = Origin.Left });
         folder.Size = new Vector2(folder.Size.X + 8 + freeWidth, LINK_ROW);
-        LocalAiExplainedRow(body, "engine_folder", folder);
+        if (LocalAiExplainedRow(body, "engine_folder", folder) is not null && !LocalAiSearching)
+        {
+            string moveKey = LLAMA_MOVE_WORK + "llamacpp";
+            bool moving = Context.Work.Find(moveKey) is not null;
+            Button moveLlama = LinkActionRow(body).Add(LinkButton(Said("local_ai.move_llamacpp"), "arrow-right", PickMoveLlamaCppFolder));
+            moveLlama.Enabled = !moving;
+            moveLlama.Tooltip = Said("local_ai.move_llamacpp_help");
+            LlamaWorkRow(body, moveKey);
+        }
+
+        var modelsFolder = new StackPanel { Direction = UIDirection.Horizontal, Spacing = 8, Size = new Vector2(430, LINK_ROW) };
+        LlamaFolderRow(modelsFolder, settings.LlamaCppModelsInForce, value =>
+        {
+            settings.LlamaCppModels = value;
+            SaveSettings();
+            _ = LocalModelLibrary.Shared.Refresh();
+        });
+        string modelsFreeText = Said("local_ai.folder_free", ("free", LlamaFree(settings.LlamaCppModelsInForce)));
+        float modelsFreeWidth = LocalAiTextWidth(modelsFreeText, 6.5f, 8);
+        modelsFolder.Add(new Label { Text = UIRichText.Literal(modelsFreeText), TextScale = LINK_SMALL, Dim = true, Size = new Vector2(modelsFreeWidth, LINK_ROW), Align = Origin.Left, Anchor = Origin.Left, Pivot = Origin.Left });
+        modelsFolder.Size = new Vector2(modelsFolder.Size.X + 8 + modelsFreeWidth, LINK_ROW);
+        if (LocalAiExplainedRow(body, "engine_models_folder", modelsFolder) is not null && !LocalAiSearching)
+        {
+            string moveKey = LLAMA_MOVE_WORK + "models";
+            bool moving = Context.Work.Find(moveKey) is not null;
+            Button moveModels = LinkActionRow(body).Add(LinkButton(Said("local_ai.move_models"), "arrow-right", PickMoveModelsFolder));
+            moveModels.Enabled = !moving;
+            moveModels.Tooltip = Said("local_ai.move_models_help");
+            LlamaWorkRow(body, moveKey);
+        }
 
         LocalAiHeading(body, Said("local_ai.server_heading"));
         LocalAiTextRow(body, "engine_port", settings.LlamaCppPort.ToString(CultureInfo.InvariantCulture), typed =>

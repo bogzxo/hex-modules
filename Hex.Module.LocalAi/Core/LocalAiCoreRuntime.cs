@@ -182,10 +182,19 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
         string? editAlias = edit is null ? null : LlamaCppEditAlias(settings, edit);
         IReadOnlyList<(string Alias, string Path)> others = LlamaCppOthers(settings);
         var presets = new Dictionary<string, LocalModelPreset>(StringComparer.Ordinal);
+        var mmprojs = new Dictionary<string, string>(StringComparer.Ordinal);
         void Preset(string name, string file)
         {
-            if (!presets.ContainsKey(name) && LocalAiRoles.Lookup(settings, LocalModelLibrary.Shared, LocalModelLibrary.FileId(file)) is { } model)
+            LocalModel? model = LocalAiRoles.Lookup(settings, LocalModelLibrary.Shared, LocalModelLibrary.FileId(file));
+            if (!presets.ContainsKey(name) && model is not null)
                 presets[name] = LocalModelPresets.For(model, settings);
+            if (!mmprojs.ContainsKey(name))
+            {
+                string? projector = model?.MmprojPath
+                    ?? LocalModelProjectors.Find(file, LlamaCppModels.OfFile(file), model?.Gguf, settings.LlamaCppModelsInForce);
+                if (!string.IsNullOrEmpty(projector))
+                    mmprojs[name] = projector;
+            }
         }
         Preset(alias, settings.LlamaCppModel);
         if (edit is not null && editAlias is not null)
@@ -193,6 +202,7 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
         foreach ((string other, string file) in others)
             Preset(other, file);
         return new LlamaCppServerConfig(settings.LlamaCppServer, settings.LlamaCppModel, alias, settings.LlamaCppPort,
-            settings.LlamaCppContext, settings.LlamaCppOffload, settings.LlamaCppExtraArgs, edit, editAlias, others, presets);
+            settings.LlamaCppContext, settings.LlamaCppOffload, settings.LlamaCppExtraArgs, edit, editAlias, others, presets,
+            mmprojs.Count > 0 ? mmprojs : null);
     }
 }

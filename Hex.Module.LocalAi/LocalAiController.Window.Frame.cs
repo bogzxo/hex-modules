@@ -60,7 +60,13 @@ internal sealed partial class LocalAiController
             return;
         if (page is { } wanted)
         {
-            // An entry point that asks for a page starts it unfiltered
+            // An entry point that asks for a page starts it unfiltered; Advanced-only pages switch out of Simple so the page is shown
+            if (!LocalAiAdvanced && wanted is not (LocalAiPage.Overview or LocalAiPage.Setups))
+            {
+                settings.LocalAiUiMode = LocalAiWindowState.ADVANCED;
+                SaveSettings();
+                RefreshSettingRow("local_ai_ui_mode");
+            }
             localAiPage = wanted;
             localAiQuery = string.Empty;
             if (localAiSearch is not null)
@@ -261,9 +267,9 @@ internal sealed partial class LocalAiController
     {
         if (Context.Work.Find(LLAMA_BUILD_WORK) is { } build)
             return LocalAiWindowState.PercentBucket(build.Progress);
-        foreach (LlamaCppModel model in LlamaCppModels.All)
+        foreach (string key in ActiveModelWorkKeys())
         {
-            if (Context.Work.Find(LLAMA_MODEL_WORK + model.Id) is { } going)
+            if (Context.Work.Find(key) is { } going)
                 return LocalAiWindowState.PercentBucket(going.Progress);
         }
         return -1;
@@ -274,6 +280,7 @@ internal sealed partial class LocalAiController
 
     // What the window shows now, as a key: events (the library scanned, a server answered) draw only when it differs from what's drawn
     private string? localAiShown;
+    private int localAiWidthDrawn;
     // The two roles' ids as drawn: compared as they are each frame (no key built), so one assigned from outside draws the window again
     private string? localAiPredictDrawn, localAiChatDrawn;
     private Label? localAiLoadedText;
@@ -286,13 +293,15 @@ internal sealed partial class LocalAiController
         LlamaCppServer? server = llamaServer;
         return LocalAiWindowState.Signature(LocalAiMode, localAiPage, settings.LocalAiSetup, localAiQuery, localAiOpenHelp, LocalAiDownloadPercent(),
             localAiShowLog, localAiGallery, localAiSelected, LocalAiRunKey(),
-            library.Folders, library.Models.Select(model => $"{model.Id}|{model.Fit}|{model.Source}|{model.Caps}|{model.Bytes}"),
-            settings.LocalAiPredictModel, settings.LocalAiChatModel, settings.LocalAiEngine, settings.LlamaCppServer, settings.EditPredictionsApiUrl, settings.LocalAiPresets,
+            library.Folders, library.Models.Select(model => $"{model.Id}|{model.Fit}|{model.Source}|{model.Caps}|{model.Bytes}|{model.MmprojPath}"),
+            localAiWindow is { } w ? (int)MathF.Round(w.Size.X) : 0,
+            settings.LocalAiPredictModel, settings.LocalAiChatModel, settings.LocalAiEngine, settings.LlamaCppServer, settings.LlamaCppFolder, settings.LlamaCppModels, settings.EditPredictionsApiUrl, settings.LocalAiPresets,
             settings.EditPredictions, settings.EditPredictionsInvocation, settings.EditPredictionsMode, settings.EditPredictionsLinkChat, settings.EditPredictionsShare, settings.Link,
             llamaPlatform is not null, llamaRelease?.Tag, llamaBackend, llamaReleaseProblem, llamaAsking, llamaMeasuring, llamaSpeeds.Count, llamaWorkProblem, localAiOllamaUp,
+            localAiHfLoading, localAiHfError, localAiHfResult?.Source, localAiHfResult?.Options.Count,
             localAiRouter is null ? "-" : string.Join(",", localAiRouter.Select(model => model.Id + ":" + model.State)),
             server?.State, server?.Adopted, server?.Config?.Alias, server?.Problem,
-            Context.Work.Find(LLAMA_BUILD_WORK) is not null, LlamaCppModels.All.Where(model => Context.Work.Find(LLAMA_MODEL_WORK + model.Id) is not null).Select(model => model.Id));
+            Context.Work.Find(LLAMA_BUILD_WORK) is not null, ActiveModelWorkKeys());
     }
 
     // Whether a box of the window's page has the keyboard: drawing the page again would take it away
@@ -319,6 +328,7 @@ internal sealed partial class LocalAiController
         }
         localAiDirty = false;
         localAiShown = shown;
+        localAiWidthDrawn = (int)MathF.Round(localAiWindow.Size.X);
         (localAiPredictDrawn, localAiChatDrawn) = (settings.LocalAiPredictModel, settings.LocalAiChatModel);
         UpdateLocalAiHeader();
         DrawLocalAiNav();

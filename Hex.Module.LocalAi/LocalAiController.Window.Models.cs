@@ -121,6 +121,9 @@ internal sealed partial class LocalAiController
             LlamaWorkRow(body, moveKey);
         }
 
+        if (model.Gguf?.LlamaCppIncompatible == true)
+            LocalAiNotice(body, "warning", Said("local_ai.llama_incompatible"), UIBadgeTone.Warning);
+
         // A recommended model not on the disk: its download, as the Work panel's item too
         if (model.Source == LocalModelSource.Catalog && model.CatalogId is { } catalogId && LlamaCppModels.Find(catalogId) is { } catalog)
         {

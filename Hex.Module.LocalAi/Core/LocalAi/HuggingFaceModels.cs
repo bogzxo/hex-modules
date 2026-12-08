@@ -475,20 +475,29 @@ internal static partial class HuggingFaceModels
 
             bool textOnlyExplicit = fileNote?.Note is { } n && (n.Contains("text-only", StringComparison.OrdinalIgnoreCase) || n.Contains("no vision", StringComparison.OrdinalIgnoreCase));
             bool fileLooksVision = LooksVision(fileName) || (fileNote?.HasVision == true);
+            // Some repos (e.g. lukey03/Qwen3.5-9B-abliterated-GGUF) publish an Ollama-only merged "*-vision-*.gguf"
+            // that llama.cpp cannot load (rope.dimension_sections length 3), while their standard GGUF works in llama.cpp
+            // with the base model's separate mmproj projector.
+            bool ollamaMergedVision = repoProjector is null && baseFallbackProjector is not null && fileName.Contains("-vision-", StringComparison.OrdinalIgnoreCase);
+            if (ollamaMergedVision)
+                continue;
+
             HuggingFaceFilePart? projector = null;
             if (repoProjector is not null && !textOnlyExplicit)
                 projector = repoProjector;
-            else if (fileLooksVision && baseFallbackProjector is not null)
+            else if (baseFallbackProjector is not null)
                 projector = baseFallbackProjector;
 
-            bool hasVision = projector is not null || (fileLooksVision && !textOnlyExplicit) || (repoVision && !textOnlyExplicit && baseFallbackProjector is not null && fileName.Contains("vision", StringComparison.OrdinalIgnoreCase));
-            string note = fileNote?.Note is { Length: > 0 } cardDesc
-                ? $"{cardDesc} · {repo}"
-                : projector is not null
-                    ? $"GGUF + vision projector · {repo}"
-                    : parts.Count > 1
-                        ? $"{parts.Count}-part GGUF · {repo}"
-                        : $"GGUF · {repo}";
+            bool hasVision = projector is not null || (fileLooksVision && !textOnlyExplicit);
+            string note = projector is not null && repoProjector is null
+                ? $"GGUF + {projector.LocalFileName} vision projector · {repo}"
+                : fileNote?.Note is { Length: > 0 } cardDesc
+                    ? $"{cardDesc} · {repo}"
+                    : projector is not null
+                        ? $"GGUF + vision projector · {repo}"
+                        : parts.Count > 1
+                            ? $"{parts.Count}-part GGUF · {repo}"
+                            : $"GGUF · {repo}";
 
             results.Add(new HuggingFaceInstallOption(
                 HuggingFaceOptionKind.Gguf,

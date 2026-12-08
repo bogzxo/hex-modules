@@ -526,7 +526,7 @@ internal sealed class GgufCache
                     ["size"] = entry.Size, ["mtime"] = entry.Mtime, ["bytes"] = i.Bytes, ["arch"] = i.Architecture, ["name"] = i.Name,
                     ["size_label"] = i.SizeLabel, ["params"] = i.Parameters, ["file_type"] = i.FileType, ["quant"] = i.Quant,
                     ["context"] = i.ContextLength, ["layers"] = i.Layers, ["embedding"] = i.EmbeddingLength, ["head_kv"] = i.HeadCountKv,
-                    ["experts"] = i.ExpertCount, ["template"] = i.ChatTemplate, ["tools"] = i.TemplateTools, ["thinking"] = i.TemplateThinking, ["fim"] = i.HasFimTokens, ["zeta"] = i.IsZeta, ["vision"] = i.HasVision,
+                    ["experts"] = i.ExpertCount, ["template"] = i.ChatTemplate, ["tools"] = i.TemplateTools, ["thinking"] = i.TemplateThinking, ["fim"] = i.HasFimTokens, ["zeta"] = i.IsZeta, ["vision"] = i.HasVision, ["llama_incompatible"] = i.LlamaCppIncompatible,
                 };
             }
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
@@ -548,6 +548,7 @@ internal sealed class GgufCache
             thinking = thought.GetValue<bool>();
         return new GgufInfo(path, L(e["bytes"]) ?? 0, S(e["arch"]), S(e["name"]), S(e["size_label"]), L(e["params"]), I(e["file_type"]), S(e["quant"]),
             I(e["context"]), I(e["layers"]), I(e["embedding"]), I(e["head_kv"]), I(e["experts"]), head,
-            e["fim"]?.GetValue<bool>() ?? false, e["zeta"]?.GetValue<bool>() ?? false, tools, thinking, e["vision"]?.GetValue<bool>() ?? false);
+            e["fim"]?.GetValue<bool>() ?? false, e["zeta"]?.GetValue<bool>() ?? false, tools, thinking, e["vision"]?.GetValue<bool>() ?? false,
+            e["llama_incompatible"]?.GetValue<bool>() ?? false);
     }
 }

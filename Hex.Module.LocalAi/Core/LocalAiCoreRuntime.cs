@@ -162,7 +162,7 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
         foreach (LocalModel model in LocalModelLibrary.Shared.Models)
         {
             if (model.Path is not { } file || model.Source is not (LocalModelSource.File or LocalModelSource.LmStudio)
-                || !model.Caps.HasFlag(LocalModelCaps.Chat) || !File.Exists(file)
+                || !model.Caps.HasFlag(LocalModelCaps.Chat) || model.Gguf?.LlamaCppIncompatible == true || !File.Exists(file)
                 || SameFile(file, settings.LlamaCppModel) || found.Any(other => SameFile(other.Path, file)))
                 continue;
             string name = model.CatalogId ?? Path.GetFileNameWithoutExtension(file);

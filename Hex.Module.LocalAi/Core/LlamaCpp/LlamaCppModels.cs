@@ -53,17 +53,12 @@ internal static class LlamaCppModels
             LocalModelCaps.Chat | LocalModelCaps.Tools | LocalModelCaps.Thinking | LocalModelCaps.Predict | LocalModelCaps.Fim | LocalModelCaps.Vision, "qwen35", 1_048_576, "Q4_K_M", 8, 4, "9B",
             MmprojFile: "mmproj-Qwythos-9B-Claude-Mythos-5-1M-F16.gguf", MmprojSize: 918_165_472, MmprojSha256: "f977efc337a2ac2ba183eea0c73e25b75fc240d56c05ed4d9b56ab451f64c82c",
             MmprojLocalFile: "mmproj-Qwythos-9B-Claude-Mythos-5-1M-F16.gguf", OllamaName: "hf.co/empero-ai/Qwythos-9B-Claude-Mythos-5-1M-GGUF:Q4_K_M"),
-        new(true, "qwen3.5-9b-abliterated-vision", "Qwen3.5 9B Abliterated (Vision)", "lukey03/Qwen3.5-9B-abliterated-GGUF", "Qwen3.5-9B-abliterated-vision-Q4_K_M.gguf",
-            6_594_462_816, "eebf93fe1af74695f4768535489d2af75c862a6bad443fa4b16e1f5a96d04394", 9.65, 9.65, QWEN,
-            "Uncensored (abliterated) Qwen3.5 9B with full vision support. Also available on Ollama as lukey03/qwen3.5-9b-abliterated-vision.",
+        new(true, "qwen3.5-9b-abliterated", "Qwen3.5 9B Abliterated", "lukey03/Qwen3.5-9B-abliterated-GGUF", "Qwen3.5-9B-abliterated-Q4_K_M.gguf",
+            5_627_044_704, "dba64d0e5cce0739e27535ee0a6b75249eb8006ce8b2d6c060e20750035c4695", 9.65, 9.65, QWEN,
+            "Uncensored (abliterated) Qwen3.5 9B with full vision via Qwen3.5-9B mmproj in llama.cpp. Also available on Ollama as lukey03/qwen3.5-9b-abliterated-vision.",
             LocalModelCaps.Chat | LocalModelCaps.Tools | LocalModelCaps.Thinking | LocalModelCaps.Predict | LocalModelCaps.Fim | LocalModelCaps.Vision, "qwen35", 262144, "Q4_K_M", 8, 4, "9B",
             MmprojFile: "mmproj-F16.gguf", MmprojSize: 918_166_080, MmprojSha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f", MmprojLocalFile: "mmproj-Qwen3.5-9B-F16.gguf",
             MmprojRepository: "unsloth/Qwen3.5-9B-GGUF", OllamaName: "lukey03/qwen3.5-9b-abliterated-vision"),
-        new(true, "qwen3.5-9b-abliterated", "Qwen3.5 9B Abliterated", "lukey03/Qwen3.5-9B-abliterated-GGUF", "Qwen3.5-9B-abliterated-Q4_K_M.gguf",
-            5_627_044_704, "dba64d0e5cce0739e27535ee0a6b75249eb8006ce8b2d6c060e20750035c4695", 9.65, 9.65, QWEN,
-            "Uncensored (abliterated) Qwen3.5 9B text-only variant. Also available on Ollama as lukey03/qwen3.5-9b-abliterated.",
-            LocalModelCaps.Chat | LocalModelCaps.Tools | LocalModelCaps.Thinking | LocalModelCaps.Predict | LocalModelCaps.Fim, "qwen35", 262144, "Q4_K_M", 8, 4, "9B",
-            OllamaName: "lukey03/qwen3.5-9b-abliterated"),
     ];
 
     /// <summary>The models that can follow instructions, best first: what edits by instruction use when the code model can't.</summary>

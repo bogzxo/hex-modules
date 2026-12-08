@@ -22,14 +22,20 @@
     <InternalsVisibleTo Include="Hex.Tests" />
   </ItemGroup>
 
-  <!-- In Debug JIT builds, build Hex.Notebooks.Render without referencing it and flow its output into
-       modules/Hex.Notebooks.Render/ so GraphicsRenderBackend's managed fallback works in Hex and Hex.Tests.
-       In Release NativeAOT builds, Hex.Notebooks.Render is published separately as a native shared DLL. -->
-  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+  <!-- In a build that isn't a publish (Debug, and a Release build or test run, which is JIT as well), build
+       Hex.Notebooks.Render without referencing it and flow its output into modules/Hex.Notebooks.Render/ so
+       GraphicsRenderBackend's managed fallback works in Hex and Hex.Tests. It was Debug only, and CI, which tests in
+       Release, had no renderer: every SVG, math and Mermaid test failed there with the module not installed.
+       A publish is NativeAOT, and Hex.Notebooks.Render is published separately as a native shared DLL. -->
+  <PropertyGroup>
+    <HexManagedRenderModule Condition="'$(Configuration)' == 'Debug' or '$(_IsPublishing)' != 'true'">true</HexManagedRenderModule>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(HexManagedRenderModule)' == 'true'">
     <ProjectReference Include="$(HexModulesRoot)Hex.Notebooks.Render\Hex.Notebooks.Render.csproj" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
 
-  <Target Name="IncludeDebugNotebooksModule" BeforeTargets="GetCopyToOutputDirectoryItems" Condition="'$(Configuration)' == 'Debug'">
+  <Target Name="IncludeDebugNotebooksModule" BeforeTargets="GetCopyToOutputDirectoryItems" Condition="'$(HexManagedRenderModule)' == 'true'">
     <ItemGroup>
       <_NotebooksModuleFiles Include="$(HexModulesRoot)Hex.Notebooks.Render\bin\$(Configuration)\$(TargetFramework)\**\*" />
       <ContentWithTargetPath Include="@(_NotebooksModuleFiles)"

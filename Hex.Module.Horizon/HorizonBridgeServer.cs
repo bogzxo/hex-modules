@@ -177,7 +177,9 @@ public sealed class HorizonBridgeServer : IDisposable
         }
         else
         {
-            Endpoint = Path.Combine(Path.GetTempPath(), $"hex-preview-{Environment.ProcessId}-{Guid.NewGuid():N}.sock");
+            // Short on purpose: a socket's path is at most 103 bytes on a Mac, whose temp folder is 49 of them already.
+            // With the whole of the id on the end it was 104 or more, and the preview never opened there
+            Endpoint = Path.Combine(Path.GetTempPath(), $"hex-preview-{Environment.ProcessId}-{Guid.NewGuid().ToString("N")[..8]}.sock");
             ownsUnixSocketFile = true;
         }
     }

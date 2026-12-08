@@ -12,7 +12,10 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+  <!-- Loaded as a managed module by a build that isn't a publish (Hex.Module.Graphics flows it into modules/), and a
+       module loaded that way needs what it depends on (SkiaSharp and the rest) beside it. Debug only, a Release build
+       or test run had the module and not its SkiaSharp, and every render failed on loading it -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' or '$(_IsPublishing)' != 'true'">
     <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
 

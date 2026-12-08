@@ -163,7 +163,7 @@ internal sealed partial class HexLinkPeer : IHexLinkBundleSource
         }
         catch (Exception e) when (e is OperationCanceledException or HexLinkException { Code: HexLinkErrors.TIMED_OUT })
         {
-            session.Tell("git/cancel", new JsonObject { ["id"] = id });
+            await session.TellAsync("git/cancel", new JsonObject { ["id"] = id }).ConfigureAwait(false);
             throw;
         }
     }

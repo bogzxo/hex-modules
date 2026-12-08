@@ -167,13 +167,14 @@ internal sealed class OpenAiChat(HttpClient http, Uri api, string model, string?
             if (Slot >= 0)
                 writer.WriteNumber("id_slot", Slot);
         }
+        bool llama = CachePrompt || PredictionProviders.IsLocal(api);
         if (Tuning.TopP > 0)
             writer.WriteNumber("top_p", Tuning.TopP);
-        if (Tuning.TopK > 0)
+        if (llama && Tuning.TopK > 0)
             writer.WriteNumber("top_k", Tuning.TopK);
-        if (Tuning.RepeatPenalty > 0)
+        if (llama && Tuning.RepeatPenalty > 0)
             writer.WriteNumber("repeat_penalty", Tuning.RepeatPenalty);
-        if (Tuning.Thinking != PredictionTuning.THINK_MODEL)
+        if (llama && Tuning.Thinking != PredictionTuning.THINK_MODEL)
         {
             writer.WriteStartObject("chat_template_kwargs");
             writer.WriteBoolean("enable_thinking", Tuning.Thinking != PredictionTuning.THINK_OFF);

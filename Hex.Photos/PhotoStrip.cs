@@ -87,10 +87,7 @@ internal sealed class PhotoStrip : UIComponent
             {
                 UIRect ring = UIRect.FromCenter(center, new Vector2(CELL + 6.0f, CELL + 6.0f));
                 Vector4 accent = skin.AccentColor with { W = 1.0f };
-                list.Rect(new UIRect(ring.Min, new Vector2(ring.Max.X, ring.Min.Y + 2.0f)), accent);
-                list.Rect(new UIRect(new Vector2(ring.Min.X, ring.Max.Y - 2.0f), ring.Max), accent);
-                list.Rect(new UIRect(ring.Min, new Vector2(ring.Min.X + 2.0f, ring.Max.Y)), accent);
-                list.Rect(new UIRect(new Vector2(ring.Max.X - 2.0f, ring.Min.Y), ring.Max), accent);
+                list.RoundOutline(ring, skin.Tokens.Metrics.RadiusSm, 2.0f, accent);
             }
         }
         list.PopClip();

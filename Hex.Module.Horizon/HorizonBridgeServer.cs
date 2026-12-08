@@ -46,16 +46,21 @@ public readonly record struct HorizonFrameReadyData(
 /// </summary>
 public sealed class HorizonBridgeServer : IDisposable
 {
-    private const int MAX_OUTBOUND_QUEUE = 256;
+    private const int MAX_INPUT_QUEUE = 256;
 
     private readonly CancellationTokenSource cts = new();
-    private readonly Channel<JsonObject> outbound = Channel.CreateBounded<JsonObject>(
-        new BoundedChannelOptions(MAX_OUTBOUND_QUEUE)
+    // Keep high-frequency input frames on a bounded DropOldest channel while control/RPC messages
+    // live on an unbounded queue so pointer/key floods can never evict Pause/Stop or RPC replies.
+    private readonly ConcurrentQueue<JsonObject> controlOutbound = new();
+    private readonly Channel<JsonObject> inputOutbound = Channel.CreateBounded<JsonObject>(
+        new BoundedChannelOptions(MAX_INPUT_QUEUE)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true,
             SingleWriter = false
         });
+    private readonly SemaphoreSlim outboundSignal = new(0);
+    private int outboundSignalPending;
     private readonly TaskCompletionSource<HorizonBridgeHelloInfo> helloTcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource connectedTcs =
@@ -188,12 +193,41 @@ public sealed class HorizonBridgeServer : IDisposable
         serverTask = Task.Run(() => RunServerAsync(cts.Token));
     }
 
-    /// <summary>Queues a raw <see cref="HorizonBridgeProtocol"/> message to the connected game process.</summary>
+    /// <summary>Queues a raw <see cref="HorizonBridgeProtocol"/> control/RPC message to the connected game process.</summary>
     public bool SendMessage(JsonObject message)
     {
         if (Volatile.Read(ref disposed) != 0)
             return false;
-        return outbound.Writer.TryWrite(message);
+
+        controlOutbound.Enqueue(message);
+        SignalOutbound();
+        return true;
+    }
+
+    private bool SendInputMessage(JsonObject message)
+    {
+        if (Volatile.Read(ref disposed) != 0)
+            return false;
+
+        if (!inputOutbound.Writer.TryWrite(message))
+            return false;
+
+        SignalOutbound();
+        return true;
+    }
+
+    private void SignalOutbound()
+    {
+        if (Interlocked.Exchange(ref outboundSignalPending, 1) == 0)
+        {
+            try
+            {
+                outboundSignal.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     public bool SendResize(int width, int height, float scale = 1.0f) =>
@@ -203,23 +237,23 @@ public sealed class HorizonBridgeServer : IDisposable
         SendMessage(HorizonBridgeProtocol.CreateFocus(focused));
 
     public bool SendInput(ReadOnlySpan<InputEvent> events) =>
-        events.Length > 0 && SendMessage(HorizonBridgeProtocol.CreateInputBatch(events));
+        events.Length > 0 && SendInputMessage(HorizonBridgeProtocol.CreateInputBatch(events));
 
     public bool SendInput(IReadOnlyList<InputEvent> events)
     {
         if (events.Count == 0)
             return false;
         if (events is List<InputEvent> list)
-            return SendMessage(HorizonBridgeProtocol.CreateInputBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list)));
+            return SendInputMessage(HorizonBridgeProtocol.CreateInputBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list)));
         if (events is InputEvent[] array)
-            return SendMessage(HorizonBridgeProtocol.CreateInputBatch(array.AsSpan()));
+            return SendInputMessage(HorizonBridgeProtocol.CreateInputBatch(array.AsSpan()));
 
         InputEvent[] copy = [.. events];
-        return SendMessage(HorizonBridgeProtocol.CreateInputBatch(copy.AsSpan()));
+        return SendInputMessage(HorizonBridgeProtocol.CreateInputBatch(copy.AsSpan()));
     }
 
     public bool SendInput(in InputEvent ev) =>
-        SendMessage(HorizonBridgeProtocol.CreateInputBatch([ev]));
+        SendInputMessage(HorizonBridgeProtocol.CreateInputBatch([ev]));
 
     public bool SendControl(BridgeControlAction action, double? numericValue = null, bool? boolValue = null) =>
         SendMessage(HorizonBridgeProtocol.CreateControl(action, numericValue, boolValue));
@@ -325,6 +359,156 @@ public sealed class HorizonBridgeServer : IDisposable
             reqId => HorizonBridgeProtocol.CreateDestroyEntity(id, reqId),
             ct).ConfigureAwait(false);
         return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonEntityMutationResult> CreateEntityPresetAsync(
+        long? parentId,
+        string preset,
+        string? name = null,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateEntityPreset(parentId, preset, name, reqId),
+            ct).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonEntityMutationResult> RenameEntityAsync(
+        long id,
+        string name,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateRenameEntity(id, name, reqId),
+            ct).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonEntityMutationResult> DuplicateEntityAsync(
+        long id,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateDuplicateEntity(id, reqId),
+            ct).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonEntityMutationResult> ReparentEntityAsync(
+        long id,
+        long newParentId,
+        int? index = null,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateReparentEntity(id, newParentId, index, reqId),
+            ct).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonEntityMutationResult> AddComponentAsync(
+        long entityId,
+        string componentType,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateAddComponent(entityId, componentType, reqId),
+            ct).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonEntityMutationResult> RemoveComponentAsync(
+        long componentId,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateRemoveComponent(componentId, reqId),
+            ct).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<List<HorizonComponentTypeItem>> ListComponentTypesAsync(CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateListComponentTypes(reqId),
+            ct).ConfigureAwait(false);
+        var items = new List<HorizonComponentTypeItem>();
+        if (reply["components"] is JsonArray arr)
+        {
+            for (int i = 0; i < arr.Count; i++)
+            {
+                if (arr[i] is not JsonObject obj) continue;
+                string full = HorizonBridgeProtocol.TryGetString(obj, "fullName") ?? string.Empty;
+                string shortName = HorizonBridgeProtocol.TryGetString(obj, "shortName") ?? full;
+                string cat = HorizonBridgeProtocol.TryGetString(obj, "category") ?? "Gameplay";
+                if (!string.IsNullOrEmpty(full))
+                    items.Add(new HorizonComponentTypeItem(full, shortName, cat));
+            }
+        }
+        return items;
+    }
+
+    public async Task<HorizonPrefabSavedResult> SavePrefabHorAsync(long entityId, string path, CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateSavePrefabHor(entityId, path, reqId),
+            ct,
+            timeoutMs: 10000).ConfigureAwait(false);
+        return new HorizonPrefabSavedResult(
+            HorizonBridgeProtocol.TryGetBool(reply, "ok", false),
+            HorizonBridgeProtocol.TryGetString(reply, "path") ?? path,
+            HorizonBridgeProtocol.TryGetString(reply, "error"));
+    }
+
+    public async Task<HorizonEntityMutationResult> InstantiatePrefabHorAsync(
+        long? parentId,
+        string path,
+        double? worldX = null,
+        double? worldY = null,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateInstantiatePrefabHor(parentId, path, worldX, worldY, reqId),
+            ct,
+            timeoutMs: 10000).ConfigureAwait(false);
+        return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+    }
+
+    public async Task<HorizonSceneLoadedResult> LoadSceneHorAsync(string path, CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateLoadSceneHor(path, reqId),
+            ct,
+            timeoutMs: 10000).ConfigureAwait(false);
+        return new HorizonSceneLoadedResult(
+            HorizonBridgeProtocol.TryGetBool(reply, "ok", false),
+            HorizonBridgeProtocol.TryGetString(reply, "path") ?? path,
+            HorizonBridgeProtocol.TryGetString(reply, "sceneName") ?? string.Empty,
+            HorizonBridgeProtocol.TryGetInt32(reply, "entityCount") ?? 0,
+            HorizonBridgeProtocol.TryGetString(reply, "error"));
+    }
+
+    public async Task<HorizonEditorCameraResult> SetEditorCameraAsync(
+        bool enabled,
+        double? x = null,
+        double? y = null,
+        double? zoom = null,
+        double? deltaX = null,
+        double? deltaY = null,
+        long? frameEntityId = null,
+        bool reset = false,
+        CancellationToken ct = default)
+    {
+        JsonObject reply = await SendRequestAsync(
+            reqId => HorizonBridgeProtocol.CreateSetEditorCamera(enabled, x, y, zoom, deltaX, deltaY, frameEntityId, reset, reqId),
+            ct).ConfigureAwait(false);
+        return new HorizonEditorCameraResult(
+            HorizonBridgeProtocol.TryGetBool(reply, "ok", false),
+            HorizonBridgeProtocol.TryGetBool(reply, "enabled", false),
+            HorizonBridgeProtocol.TryGetDouble(reply, "x") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(reply, "y") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(reply, "zoom") ?? 1.0,
+            HorizonBridgeProtocol.TryGetString(reply, "error"));
     }
 
     public async Task<HorizonMetricsSnapshot> RequestMetricsAsync(CancellationToken ct = default)
@@ -494,6 +678,11 @@ public sealed class HorizonBridgeServer : IDisposable
             catch (OperationCanceledException)
             {
             }
+            catch (Exception) when (!finished.IsFaulted)
+            {
+                // Clean peer EOF in ReaderLoopAsync can race with an in-flight write teardown;
+                // do not turn a normal disconnect into a crash error.
+            }
 
             if (finished.IsFaulted && finished.Exception?.InnerException is { } inner && !ct.IsCancellationRequested)
                 disconnectError = inner;
@@ -538,8 +727,30 @@ public sealed class HorizonBridgeServer : IDisposable
 
     private async Task WriterLoopAsync(Stream stream, CancellationToken ct)
     {
-        await foreach (JsonObject msg in outbound.Reader.ReadAllAsync(ct).ConfigureAwait(false))
-            await HorizonBridgeProtocol.WriteFrameAsync(stream, msg, ct).ConfigureAwait(false);
+        while (!ct.IsCancellationRequested)
+        {
+            // Always drain control/RPC commands ahead of bounded input batches.
+            if (controlOutbound.TryDequeue(out JsonObject? controlMsg))
+            {
+                await HorizonBridgeProtocol.WriteFrameAsync(stream, controlMsg, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            if (inputOutbound.Reader.TryRead(out JsonObject? inputMsg))
+            {
+                await HorizonBridgeProtocol.WriteFrameAsync(stream, inputMsg, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            Interlocked.Exchange(ref outboundSignalPending, 0);
+            if (!controlOutbound.IsEmpty || inputOutbound.Reader.TryPeek(out _))
+                continue;
+
+            if (inputOutbound.Reader.Completion.IsCompleted)
+                break;
+
+            await outboundSignal.WaitAsync(ct).ConfigureAwait(false);
+        }
     }
 
     private void HandleInboundMessage(JsonObject msg)
@@ -769,11 +980,29 @@ public sealed class HorizonBridgeServer : IDisposable
         if (Interlocked.Exchange(ref disposed, 1) != 0)
             return;
 
-        outbound.Writer.TryComplete();
+        inputOutbound.Writer.TryComplete();
         try { cts.Cancel(); } catch { }
         CancelPendingRequests();
-        try { serverTask?.Wait(500); } catch { }
+
+        Task? runningServerTask = serverTask;
+        if (runningServerTask is null || runningServerTask.IsCompleted)
+        {
+            CleanupNativeResources();
+            return;
+        }
+
+        _ = runningServerTask.ContinueWith(
+            static (_, state) => ((HorizonBridgeServer)state!).CleanupNativeResources(),
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void CleanupNativeResources()
+    {
         DisposeRingReader();
-        cts.Dispose();
+        try { outboundSignal.Dispose(); } catch { }
+        try { cts.Dispose(); } catch { }
     }
 }

@@ -246,7 +246,7 @@ internal sealed partial class HexLinkPeer
         {
             bundles.TryRemove(id, out _);
             if (!finished && !session.IsClosed)
-                session.Tell("git/cancel", new JsonObject { ["id"] = id });
+                await session.TellAsync("git/cancel", new JsonObject { ["id"] = id }).ConfigureAwait(false);
             stop.Cancel();
             try { await receive; } catch (Exception) { }
             if (!request.IsCompletedSuccessfully)

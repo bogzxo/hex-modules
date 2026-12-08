@@ -150,7 +150,6 @@ internal sealed partial class LocalAiController
         localAiRouter = null;
         localAiLoaded = null;
         localAiVram = null;
-        localAiScrollTo = null;
         localAiScrollPending = false;
         (llamaLogTail, llamaStateWords, llamaLogTailOf) = (null, null, null);
         localAiGpuAt = localAiVramAt = 0;

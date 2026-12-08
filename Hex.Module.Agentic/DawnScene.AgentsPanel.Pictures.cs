@@ -60,7 +60,7 @@ internal sealed partial class AgenticController
             return kept;
         }
 
-        if (Engine.WindowManager.Graphics is null || !File.Exists(path))
+        if (Engine.WindowManager.Graphics is null || !IsPicture(path) || !File.Exists(path))
             return null;
         Texture picture = Texture.Load(path, smooth: true);
         if (!picture.IsValid)
@@ -171,6 +171,11 @@ internal sealed partial class AgenticController
     internal void ShowPictureFull(string path)
     {
         ClosePictureFull();
+        if (!IsPicture(path))
+        {
+            OpenAttachedAttachment(path);
+            return;
+        }
         if (Engine.WindowManager.Graphics is null)
             return;
         // The chat's own texture of it, kept and let go of by the chat. Loaded again here it was the same texture the small
@@ -234,8 +239,8 @@ internal sealed partial class AgenticController
             Tool("go-to-file", Said("agents_panel.picture_tab"), () =>
             {
                 Close();
-                ShowFace(Hex.Shell.HexFace.Dawn);
                 Open(path);
+                SwitchFace(Hex.Shell.HexFace.Dawn);
             });
         }
         Tool("close", Said("agents_panel.picture_close"), Close);

@@ -19,7 +19,13 @@ internal static partial class InstructMentions
     public const int FILE_TOKENS = 2000;
 
     /// <summary>The instruction with its mentions taken out, the files they name (in order, once each) and whether @diagnostics was there.</summary>
-    public static (string Instruction, List<string> Files, bool Diagnostics) Parse(string text)
+    public static (string Instruction, List<string> Files, bool Diagnostics) Parse(string text) => Parse(text, null);
+
+    /// <summary>
+    /// The instruction with its mentions taken out, using <paramref name="isFile"/> when supplied so C# verbatim
+    /// <c>@identifier</c> and Python/TypeScript <c>@decorator</c> tokens are never treated as file mentions.
+    /// </summary>
+    public static (string Instruction, List<string> Files, bool Diagnostics) Parse(string text, Func<string, bool>? isFile)
     {
         var files = new List<string>();
         bool diagnostics = false;
@@ -29,12 +35,28 @@ internal static partial class InstructMentions
             if (name.Length == 0)
                 return match.Value;
             if (string.Equals(name, DIAGNOSTICS, StringComparison.OrdinalIgnoreCase))
+            {
                 diagnostics = true;
-            else if (!files.Contains(name, StringComparer.OrdinalIgnoreCase))
+                return string.Empty;
+            }
+            if (HasDecoratorSyntax(name) || !(isFile is not null ? isFile(name) : LooksLikeFileMention(name)))
+                return match.Value;
+            if (!files.Contains(name, StringComparer.OrdinalIgnoreCase))
                 files.Add(name);
             return string.Empty;
         });
         return (Spaces().Replace(rest, " ").Trim(), files, diagnostics);
+    }
+
+    private static bool HasDecoratorSyntax(string name) =>
+        name.IndexOfAny(['(', ')', '{', '}', '[', ']', '=', '\'', '"', '<', '>']) >= 0;
+
+    private static bool LooksLikeFileMention(string name)
+    {
+        if (name.IndexOfAny(['/', '\\']) >= 0)
+            return true;
+        int dot = name.LastIndexOf('.');
+        return dot >= 0 && dot < name.Length - 1 && char.IsLetterOrDigit(name[^1]) && name.Any(char.IsLetter);
     }
 
     [GeneratedRegex(@"[ \t]{2,}")]

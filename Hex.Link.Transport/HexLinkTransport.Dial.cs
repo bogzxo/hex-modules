@@ -51,14 +51,14 @@ internal sealed partial class HexLinkTransport
                 throw new HexLinkRefused("unknown", $"{address} answered as a device this machine doesn't know");
             }
 
-            RequireSelectedRoute(pin, address, port);
+            RequireSelectedRoute(pin, address, port, host);
             await Say(ssl, HelloLine("link"), timeout.Token);
             string? line = await Answer(ssl, timeout.Token);
             Hello? hello = ParseHello(line, pin);
             if (hello is null || hello.Mode != "link" || hello.Version != 1)
                 throw new HexLinkRefused("refused", $"{address} said something that isn't Link's answer");
 
-            RequireSelectedRoute(pin, address, port);
+            RequireSelectedRoute(pin, address, port, host);
             string? savedHost = trust.Find(pin)?.Address == host && !IPAddress.TryParse(host, out _) ? host : null;
             HexLinkConnection connection = await DiallerSettles(ssl, socket, hello.Device, address, port, timeout.Token,
                 NegotiateBulk(hello.Bulk), savedHost);

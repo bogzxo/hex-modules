@@ -54,6 +54,7 @@ internal sealed class PhotoOverlay : UIComponent
         Vector4 back = Ground;
         Vector4 text = TextColor;
 
+        UISkinTokens tokens = skin.Tokens;
         IReadOnlyList<string> lines = Lines;
         if (lines.Count > 0)
         {
@@ -65,7 +66,9 @@ internal sealed class PhotoOverlay : UIComponent
             // The top left corner, y going up in the drawing's units, the first line at the top
             float top = Bounds.Max.Y - MARGIN;
             var box = new UIRect(new Vector2(Bounds.Min.X + MARGIN, top - height - PAD * 2), new Vector2(Bounds.Min.X + MARGIN + width + PAD * 2, top));
-            list.Rect(box, back);
+            float radius = tokens.Metrics.RadiusMd;
+            list.RoundRect(box, radius, back);
+            list.RoundOutline(box, radius, tokens.Metrics.BorderWidth, tokens.GlassEdge);
             float y = box.Max.Y - PAD;
             for (int i = 0; i < lines.Count; i++)
             {
@@ -79,7 +82,9 @@ internal sealed class PhotoOverlay : UIComponent
             Vector2 size = skin.Font.Measure(words, TEXT_SCALE, markup: false) + new Vector2(PAD * 3, PAD * 1.6f);
             var at = new Vector2(Bounds.Center.X, Bounds.Min.Y + BottomInset + MARGIN + size.Y / 2);
             UIRect pill = UIRect.FromCenter(at, size);
-            list.Rect(pill, back);
+            float pillRadius = tokens.IsSquare ? 0.0f : pill.Height * 0.5f;
+            list.RoundRect(pill, pillRadius, back);
+            list.RoundOutline(pill, pillRadius, tokens.Metrics.BorderWidth, tokens.GlassEdge);
             list.Text(words, pill, Origin.Center, TEXT_SCALE, text, markup: false);
         }
     }

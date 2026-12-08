@@ -24,6 +24,13 @@ internal sealed class HexAgentChatsKept
     private readonly Dictionary<string, long> written = new(StringComparer.Ordinal);
     private string listWritten = string.Empty;
 
+    private enum WriteKind { Chat, Delete, List }
+    private readonly record struct WriteOp(WriteKind Kind, string Key, long Stamp, string Path, JsonNode? Node, string? Text);
+
+    private readonly List<(string Key, long Stamp)> failedWrites = [];
+    private readonly HashSet<string> failedDeletes = new(StringComparer.Ordinal);
+    private string? failedList;
+
     public HexAgentChatsKept(string folder)
     {
         Folder = folder;
@@ -62,12 +69,29 @@ internal sealed class HexAgentChatsKept
     /// </summary>
     public void Keep(IReadOnlyList<HexAgentChat> chats, JsonObject state)
     {
+        // Reconcile any partial I/O failures from previous background batches so they are retried rather than forgotten.
+        HashSet<string> pendingDeletes;
+        lock (writing)
+        {
+            foreach (var (key, stamp) in failedWrites)
+            {
+                if (written.TryGetValue(key, out long current) && current == stamp)
+                    written.Remove(key);
+            }
+            failedWrites.Clear();
+            pendingDeletes = [.. failedDeletes];
+            failedDeletes.Clear();
+            if (failedList is not null && failedList == listWritten)
+                listWritten = string.Empty;
+            failedList = null;
+        }
+
         // What moved made into text here, on the thread that owns the chats, and written to the disk on a thread of its own
         // in the order it was made. Written here, a streaming agent's chat was a file write every few seconds on the
         // editor's thread
         // Only the chat's rows are copied into a tree of nodes here (a snapshot nothing else holds), the text of it, the
         // costly part of a big chat, is written out on the thread that writes it
-        var writes = new List<(string Path, JsonNode? Node, string? Text)>();
+        var writes = new List<WriteOp>();
         var keys = new JsonArray();
         var now = new HashSet<string>(StringComparer.Ordinal);
         foreach (HexAgentChat chat in chats)
@@ -81,7 +105,7 @@ internal sealed class HexAgentChatsKept
             JsonObject node = HexAgentChatStore.Write(chat);
             if (chat.ForkFrom is { Length: > 0 } forkFrom)
                 node["fork_from"] = forkFrom;
-            writes.Add((FileOf(chat.Key), node, null));
+            writes.Add(new WriteOp(WriteKind.Chat, chat.Key, stamp, FileOf(chat.Key), node, null));
             written[chat.Key] = stamp;
         }
 
@@ -89,15 +113,21 @@ internal sealed class HexAgentChatsKept
         foreach (string gone in written.Keys.Where(key => !now.Contains(key)).ToArray())
         {
             written.Remove(gone);
-            writes.Add((FileOf(gone), null, null));
+            pendingDeletes.Add(gone);
         }
 
         state["chats"] = keys;
         string list = state.ToJsonString();
         if (list != listWritten)
         {
-            writes.Add((Path.Combine(Folder, LIST), null, list));
+            writes.Add(new WriteOp(WriteKind.List, LIST, 0, Path.Combine(Folder, LIST), null, list));
             listWritten = list;
+        }
+
+        foreach (string gone in pendingDeletes)
+        {
+            if (!now.Contains(gone))
+                writes.Add(new WriteOp(WriteKind.Delete, gone, 0, FileOf(gone), null, null));
         }
 
         if (writes.Count == 0)
@@ -111,24 +141,55 @@ internal sealed class HexAgentChatsKept
     private readonly Lock writing = new();
     private Task lastWrite = Task.CompletedTask;
 
-    // A batch of writes, a file's text or its deletion for null, never throwing past here
-    private static void WriteAll(string folder, List<(string Path, JsonNode? Node, string? Text)> writes)
+    // A batch of writes, a file's text or its deletion for null, continuing past individual failures and recording them for retry
+    private void WriteAll(string folder, List<WriteOp> writes)
     {
         try
         {
             Directory.CreateDirectory(folder);
-            foreach (var (path, node, text) in writes)
-            {
-                if (node is null && text is null)
-                    File.Delete(path);
-                else if (text is not null)
-                    WriteOver(path, text);
-                else
-                    WriteOver(path, node!);
-            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            lock (writing)
+            {
+                foreach (WriteOp op in writes)
+                    RecordFailureLocked(op);
+            }
+            return;
+        }
+
+        foreach (WriteOp op in writes)
+        {
+            try
+            {
+                if (op.Kind == WriteKind.Delete)
+                    File.Delete(op.Path);
+                else if (op.Text is not null)
+                    WriteOver(op.Path, op.Text);
+                else
+                    WriteOver(op.Path, op.Node!);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                lock (writing)
+                    RecordFailureLocked(op);
+            }
+        }
+    }
+
+    private void RecordFailureLocked(WriteOp op)
+    {
+        switch (op.Kind)
+        {
+            case WriteKind.Chat:
+                failedWrites.Add((op.Key, op.Stamp));
+                break;
+            case WriteKind.Delete:
+                failedDeletes.Add(op.Key);
+                break;
+            case WriteKind.List:
+                failedList = op.Text;
+                break;
         }
     }
 
@@ -180,7 +241,7 @@ internal sealed class HexAgentChatsKept
                         written[chat.Key] = Stamp(chat);
                     }
                 }
-                catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or IOException)
+                catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or IOException or UnauthorizedAccessException)
                 {
                 }
             }
@@ -200,20 +261,35 @@ internal sealed class HexAgentChatsKept
     // The files nothing kept names any more, left by a Hex that went down between a chat going and the list being written
     private void Tidy(HashSet<string> keys)
     {
-        foreach (string file in Directory.EnumerateFiles(Folder, "chat-*.json"))
+        try
         {
-            string key = Path.GetFileNameWithoutExtension(file)["chat-".Length..];
-            if (!keys.Contains(key))
-                File.Delete(file);
+            foreach (string file in Directory.EnumerateFiles(Folder, "chat-*.json"))
+            {
+                string key = Path.GetFileNameWithoutExtension(file)["chat-".Length..];
+                if (keys.Contains(key))
+                    continue;
+                try { File.Delete(file); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
         }
 
-        if (Directory.Exists(History.Folder))
+        if (!Directory.Exists(History.Folder))
+            return;
+        try
         {
             foreach (string file in Directory.EnumerateFiles(History.Folder, "*.jsonl"))
             {
-                if (!keys.Contains(Path.GetFileNameWithoutExtension(file)))
-                    File.Delete(file);
+                if (keys.Contains(Path.GetFileNameWithoutExtension(file)))
+                    continue;
+                try { File.Delete(file); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
         }
     }
 

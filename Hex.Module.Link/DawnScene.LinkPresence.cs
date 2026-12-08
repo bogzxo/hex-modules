@@ -48,8 +48,7 @@ internal sealed partial class LinkController
 
     /// <summary>A #rrggbb colour as a colour, null when it isn't one.</summary>
     internal static Vector4? LinkColourOf(string? said) =>
-        said is { Length: 7 } && said[0] == '#' && uint.TryParse(said.AsSpan(1), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out uint rgb)
-            ? new Vector4(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, 1.0f) : null;
+        said is { Length: 7 } && said[0] == '#' && UIPalette.TryParseHex(said, out Vector4 c) ? c : null;
 
     /// <summary>Takes the colour a device picked for itself, or lets go of it for null, so it's drawn in it everywhere.</summary>
     internal static void LinkPickColour(string deviceId, string? said)

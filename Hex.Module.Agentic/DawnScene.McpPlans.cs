@@ -165,12 +165,17 @@ internal sealed partial class AgenticController
     private static HashSet<string> ClaimedFiles(HexAgentPlan? plan) =>
         plan is null ? [] : [.. plan.Items.Where(item => item.Open).SelectMany(item => item.Files ?? []).Select(HexAgentPlan.FileKey)];
 
-    /// <summary>The other chats whose open steps name a file this one's open steps do, with the file and their step.</summary>
+    /// <summary>The other chats whose open steps name a file or glob overlapping this one's open steps.</summary>
     private IEnumerable<(HexAgentChat Chat, HexPlanItem Step, string File)> Claims(HexAgentChat self, HexAgentPlan plan)
     {
-        Dictionary<string, string> mine = [];
+        List<(string Key, string Raw)> mine = [];
+        HashSet<string> seenMine = [];
         foreach (string file in plan.Items.Where(item => item.Open).SelectMany(item => item.Files ?? []))
-            mine.TryAdd(HexAgentPlan.FileKey(file), file);
+        {
+            string key = HexAgentPlan.FileKey(file);
+            if (seenMine.Add(key))
+                mine.Add((key, file));
+        }
         if (mine.Count == 0)
             yield break;
 
@@ -182,8 +187,14 @@ internal sealed partial class AgenticController
             {
                 foreach (string file in step.Files!)
                 {
-                    if (mine.TryGetValue(HexAgentPlan.FileKey(file), out string? named))
-                        yield return (other, step, named);
+                    foreach (var (_, myRaw) in mine)
+                    {
+                        if (HexAgentPlan.ClaimsOverlap(myRaw, file))
+                        {
+                            yield return (other, step, myRaw);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -217,7 +228,8 @@ internal sealed partial class AgenticController
         {
             if (other == chat || other.Plan is not { } theirs)
                 continue;
-            string[] waiting = [.. theirs.Items.Where(item => item.Open).SelectMany(item => item.Files ?? []).Where(file => freed.Contains(HexAgentPlan.FileKey(file))).Distinct()];
+            string[] waiting = [.. theirs.Items.Where(item => item.Open).SelectMany(item => item.Files ?? [])
+                .Where(file => freed.Any(freedFile => HexAgentPlan.ClaimsOverlap(freedFile, file))).Distinct()];
             if (waiting.Length == 0)
                 continue;
 

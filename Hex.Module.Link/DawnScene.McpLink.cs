@@ -115,7 +115,13 @@ internal sealed partial class LinkController
                 .Append(peer.Device.Os).Append(' ').Append(peer.Device.Arch).Append(")\n");
             said.Append("  it lets you: ").Append(LinkRightsWords(peer.Granted)).Append("; you let it: ").Append(LinkRightsWords(here)).Append('\n');
             string address = peer.Session.Connection.Address;
-            said.Append("  current route: ").Append(LinkRouteIsVpn(address) ? "VPN " : "LAN ").Append(address).Append('\n');
+            string routeLabel = LinkRouteKind(address) switch
+            {
+                LinkRouteRank.Vpn => "VPN ",
+                LinkRouteRank.Lan => "LAN ",
+                _ => "Network "
+            };
+            said.Append("  current route: ").Append(routeLabel).Append(address).Append('\n');
             if (device is not null)
                 AppendLinkRoutes(said, device, routes);
             if (peer.Workspace.Folders.Count > 0)
@@ -151,8 +157,13 @@ internal sealed partial class LinkController
     private static void AppendLinkRoutes(StringBuilder said, HexLinkKnown device, Func<HexLinkKnown, HexLinkEndpoint[]>? routes)
     {
         said.Append("  route preference: ").Append(device.PreferredRoute is { } route ? LinkRouteAddress(route) : "Automatic (LAN first)").Append('\n');
-        foreach (var group in (routes?.Invoke(device) ?? LinkDeviceRoutes(device, [], [])).GroupBy(endpoint => LinkRouteIsVpn(endpoint.Host)))
-            said.Append(group.Key ? "  VPN addresses: " : "  LAN addresses: ").AppendJoin(", ", group.Select(LinkRouteAddress)).Append('\n');
+        foreach (var group in (routes?.Invoke(device) ?? LinkDeviceRoutes(device, [], [])).GroupBy(endpoint => LinkRouteKind(endpoint.Host)))
+            said.Append(group.Key switch
+            {
+                LinkRouteRank.Vpn => "  VPN addresses: ",
+                LinkRouteRank.Lan => "  LAN addresses: ",
+                _ => "  Network addresses: "
+            }).AppendJoin(", ", group.Select(LinkRouteAddress)).Append('\n');
     }
 
     // Rights as the tools say them

@@ -28,9 +28,13 @@ internal static class ChatStreams
             PredictionProviders.OLLAMA => OllamaChat.Url(url) is { } chat
                 ? new OllamaChat(PredictionProviders.Shared, chat, model) { Tuning = tuning, MaxTokens = maxTokens }
                 : null,
-            PredictionProviders.OPENAI or PredictionProviders.LLAMACPP => OpenAiChat.Url(url) is { } completions
+            PredictionProviders.OPENAI => OpenAiChat.Url(url) is { } completions
                 ? new OpenAiChat(PredictionProviders.Shared, completions, model, string.IsNullOrWhiteSpace(key) ? null : key)
                     { Tuning = tuning, MaxTokens = maxTokens }
+                : null,
+            PredictionProviders.LLAMACPP => OpenAiChat.Url(url) is { } completions
+                ? new OpenAiChat(PredictionProviders.Shared, completions, model, null)
+                    { Tuning = tuning, MaxTokens = maxTokens, CachePrompt = true }
                 : null,
             _ => null,
         };

@@ -38,6 +38,6 @@ internal sealed unsafe partial class GraphicsRenderBackend
             return UnpackManagedBitmap(rc, w, h, natW, natH, pixels, error);
         }
 
-        throw new InvalidOperationException("Graphics rendering library is not installed.");
+        throw BackendUnavailableException();
     }
 }

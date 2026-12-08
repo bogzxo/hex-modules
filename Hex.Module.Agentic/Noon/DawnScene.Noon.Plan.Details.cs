@@ -168,8 +168,8 @@ internal sealed partial class AgenticController
                 Tooltip = Said("noon.plan_file_tip"),
                 OnPressed = () =>
                 {
-                    ShowFace(HexFace.Dawn);
                     Open(path);
+                    SwitchFace(HexFace.Dawn);
                 }
             });
         }

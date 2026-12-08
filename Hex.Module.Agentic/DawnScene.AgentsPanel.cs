@@ -192,7 +192,7 @@ internal sealed partial class AgenticController
         {
             if (Engine.Input.Keyboard.Shift)
                 return false;
-            if (TakeFirstSlash(sending: true))
+            if (TakeFirstSlash(sending: true) || TakeFirstMention())
                 return true;
             SendToAgent();
             return true;
@@ -343,10 +343,7 @@ internal sealed partial class AgenticController
 
     private void NewAgentChat()
     {
-        agentChat = null;
-        agentDraftContext = null;
-        if (agentsInput is not null)
-            agentsInput.Text = string.Empty;
+        ShowDraftOf(null);
         // Begun from a narrow window's fleet, the middle comes back before the box takes the keys
         FleetPicked();
         agentsInput?.Focus();

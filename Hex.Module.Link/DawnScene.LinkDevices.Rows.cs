@@ -122,7 +122,8 @@ internal sealed partial class LinkController
             return text;
         bool knownIp = IPAddress.TryParse(address, out IPAddress? ip);
         bool vpn = ip is not null && LinkIsVpn(ip);
-        string route = Said(!knownIp ? "link.tip_route_network" : vpn ? "link.tip_route_vpn" : "link.tip_route") + " " + Said("link.devices_route_tip", ("address", address),
+        bool network = !knownIp || (!vpn && !HexLinkAddresses.IsPrivate(ip!));
+        string route = Said(network ? "link.tip_route_network" : vpn ? "link.tip_route_vpn" : "link.tip_route") + " " + Said("link.devices_route_tip", ("address", address),
             ("choice", known.PreferredRoute is { } routeChoice ? LinkRouteAddress(routeChoice) : Said("link.devices_route_auto")));
         return text.Length > 0 ? text + "\n" + route : route;
     }
@@ -143,7 +144,7 @@ internal sealed partial class LinkController
     internal static string LinkPlainRights(HexLinkRights rights, bool yours)
     {
         string owner = Said(yours ? "link.plain_owner_yours" : "link.plain_owner_theirs");
-        var things = new List<string>(4);
+        var things = new List<string>(6);
         bool view = HexLinkAllowed.Has(rights, HexLinkRights.View), edit = HexLinkAllowed.Has(rights, HexLinkRights.Edit);
         if (view && edit)
             things.Add(Said("link.plain_view_edit_files", ("owner", owner)));
@@ -153,11 +154,13 @@ internal sealed partial class LinkController
             things.Add(Said("link.plain_edit_files", ("owner", owner)));
         if (HexLinkAllowed.Has(rights, HexLinkRights.Steer))
             things.Add(Said("link.plain_steer", ("owner", owner)));
-        if (HexLinkAllowed.Has(rights, HexLinkRights.Predict))
+        if (HexLinkAllowed.Has(rights, HexLinkRights.Steer) && HexLinkAllowed.Has(rights, HexLinkRights.Manage))
+            things.Add($"manage {owner} agents");
+        if (rights.HasFlag(HexLinkRights.Predict))
             things.Add(Said("link.plain_predict", ("owner", owner)));
         if (HexLinkAllowed.Has(rights, HexLinkRights.Ports))
             things.Add(Said("link.plain_ports", ("owner", owner)));
-        if (HexLinkAllowed.Has(rights, HexLinkRights.Ai))
+        if (rights.HasFlag(HexLinkRights.Ai))
             things.Add(Said("link.plain_ai", ("owner", owner)));
         return things.Count switch
         {
@@ -183,7 +186,7 @@ internal sealed partial class LinkController
             }),
             new DialogChoice(Said("link.pair_cancel")));
         dialog.Body.Size = new Vector2(Math.Clamp(chrome.Root.Bounds.Width - 80, 350, 460), 0);
-        HexLinkPreset preset = (grants & (HexLinkRights.Ports | HexLinkRights.Ai)) != 0 ? HexLinkPreset.Custom : (grants & ~LINK_EXTRAS) switch
+        HexLinkPreset preset = (grants & (HexLinkRights.Ports | HexLinkRights.Ai | HexLinkRights.Manage)) != 0 ? HexLinkPreset.Custom : (grants & ~LINK_EXTRAS) switch
         {
             HexLinkRights.View => HexLinkPreset.Viewer,
             HexLinkRights.View | HexLinkRights.Edit => HexLinkPreset.Collaborator,

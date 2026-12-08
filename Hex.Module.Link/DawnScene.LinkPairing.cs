@@ -15,7 +15,7 @@ internal sealed partial class LinkController
     private const long LINK_ENDED_SHOWN_MS = 2500;
 
     // The switches of the dialog up, the line that says why it ended and when it closes by itself after that
-    private ToggleButton? linkPairView, linkPairSteer, linkPairEdit, linkPairPredict, linkPairPorts, linkPairAi;
+    private ToggleButton? linkPairView, linkPairSteer, linkPairEdit, linkPairPredict, linkPairPorts, linkPairAi, linkPairManage;
     private Label? linkPairEnded;
     private LinkPairingAsk? linkPairAwaitingPeer;
     private long linkPairCloseAt;
@@ -26,16 +26,18 @@ internal sealed partial class LinkController
     /// <summary>What's ticked in the pairing dialog, nothing when it isn't up. For the self test and the Pair button.</summary>
     internal HexLinkRights LinkPairTicked => LinkPairRights(
         linkPairView?.State == true, linkPairSteer?.State == true, linkPairEdit?.State == true,
-        linkPairPredict?.State == true, linkPairPorts?.State == true, linkPairAi?.State == true);
+        linkPairPredict?.State == true, linkPairPorts?.State == true, linkPairAi?.State == true,
+        linkPairManage?.State == true);
 
-    /// <summary>The rights the pairing dialog's switches make, every one of them (view, steer, edit, completions, ports, AI models).</summary>
-    internal static HexLinkRights LinkPairRights(bool view, bool steer, bool edit, bool predict, bool ports, bool ai) =>
+    /// <summary>The rights the pairing dialog's switches make, every one of them (view, steer, edit, completions, ports, AI models, manage).</summary>
+    internal static HexLinkRights LinkPairRights(bool view, bool steer, bool edit, bool predict, bool ports, bool ai, bool manage = false) =>
         (view ? HexLinkRights.View : HexLinkRights.None)
         | (steer ? HexLinkRights.Steer : HexLinkRights.None)
         | (edit ? HexLinkRights.Edit : HexLinkRights.None)
         | (predict ? HexLinkRights.Predict : HexLinkRights.None)
         | (ports ? HexLinkRights.Ports : HexLinkRights.None)
-        | (ai ? HexLinkRights.Ai : HexLinkRights.None);
+        | (ai ? HexLinkRights.Ai : HexLinkRights.None)
+        | (manage ? HexLinkRights.Manage : HexLinkRights.None);
 
     /// <summary>A pairing asked about with the dialog, one up already for another pairing declined and closed first.</summary>
     private void ShowLinkPairing(LinkPairingAsk ask)
@@ -92,6 +94,7 @@ internal sealed partial class LinkController
         linkPairPredict = toggles[3];
         linkPairPorts = toggles[4];
         linkPairAi = toggles[5];
+        linkPairManage = toggles[6];
         linkPairEnded = body.Add(new Label { Text = string.Empty, Wrap = true, Size = new Vector2(wide, 0), Align = Origin.TopLeft, Anchor = Origin.Left, Visible = false });
         dialog.Buttons[0].Enabled = ask.CanApprove(ask.InitialRights);
         WireLinkPairingApproval(dialog, linkPairEnded, ask, () => LinkPairTicked, () => settings.LinkPairBiometrics,
@@ -255,7 +258,7 @@ internal sealed partial class LinkController
             open.Close();
         linkPairingDialog = null;
         linkPairAwaitingPeer = null;
-        linkPairView = linkPairSteer = linkPairEdit = linkPairPredict = linkPairPorts = linkPairAi = null;
+        linkPairView = linkPairSteer = linkPairEdit = linkPairPredict = linkPairPorts = linkPairAi = linkPairManage = null;
         linkPairEnded = null;
         linkPairCloseAt = 0;
     }

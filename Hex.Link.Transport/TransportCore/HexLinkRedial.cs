@@ -117,6 +117,8 @@ internal sealed class HexLinkRedial
         if (linked.TryGetValue(id, out var was) && was == endpoint)
             return;
         linked[id] = endpoint;
+        if (addresses.TryGetValue(id, out HexLinkEndpoint[]? existing) && existing.Length > 0 && existing[0] != endpoint)
+            addresses[id] = [.. existing.Prepend(endpoint).Distinct().Take(MOST_KEPT_ENDPOINTS)];
         Save();
     }
 
@@ -164,10 +166,10 @@ internal sealed class HexLinkRedial
             {
                 if (stored[id] is JsonArray list)
                     addresses[id] = [.. list.OfType<JsonObject>().Take(MOST_KEPT_ENDPOINTS)
-                        .Select(each => Endpoint(HexLinkData.String(each, "host", 100), HexLinkData.Int(each, "port") ?? 0))
+                        .Select(each => Endpoint(HexLinkData.String(each, "host", HexLinkInviteRoute.MaxHostLength), HexLinkData.Int(each, "port") ?? 0))
                         .OfType<HexLinkEndpoint>().Distinct()];
                 if (stored[LAST_LINKED] is JsonObject worked && worked[id] is JsonObject last
-                    && Endpoint(HexLinkData.String(last, "host", 100), HexLinkData.Int(last, "port") ?? 0) is { } endpoint)
+                    && Endpoint(HexLinkData.String(last, "host", HexLinkInviteRoute.MaxHostLength), HexLinkData.Int(last, "port") ?? 0) is { } endpoint)
                     linked[id] = endpoint;
             }
         }
@@ -209,14 +211,65 @@ internal sealed class HexLinkRedial
     {
         int port = HexLinkData.Int(said, "listen_port") ?? 0;
         bool allowLoopback = IPAddress.TryParse(observed, out IPAddress? remote) && IPAddress.IsLoopback(remote);
-        return [.. HexLinkData.Strings(said, "addresses", MOST_ENDPOINTS, 100).Prepend(observed)
-            .Select(host => Endpoint(host, port)).OfType<HexLinkEndpoint>().Distinct()
-            .Where(endpoint => allowLoopback || !IPAddress.IsLoopback(IPAddress.Parse(endpoint.Host)))];
+        IEnumerable<HexLinkEndpoint> advertised = HexLinkData.Strings(said, "addresses", MOST_ENDPOINTS, 100)
+            .Where(host => IPAddress.TryParse(host, out IPAddress? ip) && HexLinkAddresses.IsPrivate(ip) && (allowLoopback || !IPAddress.IsLoopback(ip)))
+            .Select(host => Endpoint(host, port))
+            .OfType<HexLinkEndpoint>();
+        if (Endpoint(observed, port) is { } from && (allowLoopback || !IsLoopbackEndpoint(from)))
+            advertised = advertised.Prepend(from);
+        return [.. advertised.Distinct()];
     }
 
-    internal static HexLinkEndpoint? Endpoint(string? host, int port) =>
-        port is > 0 and <= 65535 && IPAddress.TryParse(host, out var address) && HexLinkAddresses.IsPrivate(address)
-            ? new HexLinkEndpoint(HexLinkAddresses.Show(address), port) : null;
+    private static bool IsLoopbackEndpoint(HexLinkEndpoint endpoint) =>
+        endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+        || (IPAddress.TryParse(endpoint.Host, out IPAddress? ip) && IPAddress.IsLoopback(ip));
+
+    internal static HexLinkEndpoint? Endpoint(string? host, int port)
+    {
+        if (port is <= 0 or > 65535 || string.IsNullOrWhiteSpace(host))
+            return null;
+        string trimmed = host.Trim();
+        if (trimmed.Length > HexLinkInviteRoute.MaxHostLength || trimmed.Any(char.IsWhiteSpace) || trimmed.Contains('[') || trimmed.Contains('%'))
+            return null;
+
+        bool ipCandidate = trimmed.Contains(':') || trimmed.Count(c => c == '.') == 3;
+        if (ipCandidate && IPAddress.TryParse(trimmed, out IPAddress? address))
+        {
+            if (address.IsIPv4MappedToIPv6)
+                address = address.MapToIPv4();
+            if (IsDisallowedIp(address))
+                return null;
+            return new HexLinkEndpoint(HexLinkAddresses.Show(address), port);
+        }
+
+        string normalized = trimmed.TrimEnd('.');
+        if (normalized.Length == 0 || trimmed.EndsWith("..", StringComparison.Ordinal))
+            return null;
+        if (normalized.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+            return null;
+        string[] labels = normalized.Split('.');
+        if (labels.Any(label => label.Length is 0 or > 63 || label.StartsWith('-') || label.EndsWith('-')
+            || label.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')))
+            return null;
+        // Reject malformed all-numeric host strings such as "999.999.999.999" or "12345".
+        if (labels[^1].All(char.IsAsciiDigit))
+            return null;
+        return new HexLinkEndpoint(normalized.ToLowerInvariant(), port);
+    }
+
+    private static bool IsDisallowedIp(IPAddress address)
+    {
+        if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.Broadcast))
+            return true;
+        if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            address.TryWriteBytes(bytes, out _);
+            return (bytes[0] & 0xF0) == 0xE0;
+        }
+        return address.IsIPv6Multicast;
+    }
 
     public static IReadOnlyList<string> LocalAddresses(bool loopbackOnly)
     {

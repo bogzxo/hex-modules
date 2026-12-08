@@ -23,8 +23,8 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
 
     private static bool SameFile(string a, string b)
     {
-        try { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }
-        catch (ArgumentException) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+        try { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), PlatformPaths.Comparison); }
+        catch (ArgumentException) { return string.Equals(a, b, PlatformPaths.Comparison); }
     }
 
     public int IncrementDiskCheckCount(HexSettings settings) => settings.IncrementLlamaCppDiskChecks();
@@ -63,7 +63,11 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
     public string? LocalAiFileOf(HexSettings settings, string id)
     {
         if (LocalModelLibrary.PathOfId(id) is { } path)
-            return LocalModelLibrary.Shared.Find(id)?.Path ?? path;
+        {
+            if (LocalModelLibrary.Shared.Find(id)?.Path is { } scanned && File.Exists(scanned))
+                return scanned;
+            return path;
+        }
         if (id.StartsWith("catalog:", StringComparison.OrdinalIgnoreCase) && LlamaCppModels.Find(id[8..]) is { } catalog)
             return LlamaCppInstalled(settings, catalog);
         return null;
@@ -78,7 +82,7 @@ internal sealed class LocalAiCoreRuntime : ILocalAiCoreRuntime
             settings.LlamaCppModel = code;
         if (settings.LocalAiChatModel.Length == 0)
             return;
-        if (string.Equals(settings.LocalAiChatModel, settings.LocalAiPredictModel, StringComparison.OrdinalIgnoreCase))
+        if (LocalModelLibrary.SameId(settings.LocalAiChatModel, settings.LocalAiPredictModel))
         {
             settings.AiEditModel = string.Empty;
             return;

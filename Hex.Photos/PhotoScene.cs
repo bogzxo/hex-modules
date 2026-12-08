@@ -30,24 +30,11 @@ internal sealed partial class PhotoScene : Scene
     private const string SKIN_DIRECTORY = "Assets/uix/flat/", SKIN_FILE = "skin.hor", SKIN_NAME = "flat";
     private const float TITLE_HEIGHT = 40.0f;
 
-    // How much the textures kept may weigh, the shown picture whole and its neighbours at the window's size
-    private const long TEXTURE_BUDGET = 768L * 1024 * 1024;
+    // How much the textures kept may weigh, the shown picture whole and its neighbours within budget
+    internal const long TEXTURE_BUDGET = 768L * 1024 * 1024;
 
     // Neighbours decoded ahead, the way the walk is going and the way back
     private const int AHEAD = 2, BEHIND = 1;
-
-    private readonly record struct PhotoCacheKey(string Path, PhotoQuality Quality);
-
-    private sealed class PhotoCacheKeyComparer : IEqualityComparer<PhotoCacheKey>
-    {
-        public static readonly PhotoCacheKeyComparer Instance = new();
-
-        public bool Equals(PhotoCacheKey x, PhotoCacheKey y) =>
-            x.Quality == y.Quality && PhotoFolder.PathComparer.Equals(x.Path, y.Path);
-
-        public int GetHashCode(PhotoCacheKey obj) =>
-            HashCode.Combine(PhotoFolder.PathComparer.GetHashCode(obj.Path), obj.Quality);
-    }
 
     public override Camera ActiveCamera { get; protected set; }
 
@@ -141,6 +128,7 @@ internal sealed partial class PhotoScene : Scene
         askedAt = Stopwatch.GetTimestamp();
         opening = true;
         problems.Remove(full);
+        decodeRetries.Remove(full);
         ClearHeld();
         PlaceChrome();
         Want();
@@ -248,7 +236,7 @@ internal sealed partial class PhotoScene : Scene
     /// <summary>The best texture there is of the picture walked to, on the stage, its zoom set the first time.</summary>
     private void Show()
     {
-        if (folder?.Current is not { } current || Animating)
+        if (folder?.Current is not { } current || Animating || deletingPaths.Contains(current))
             return;
 
         if (!textures.TryGet(Key(current, PhotoQuality.Full), out PhotoTexture? best) && !textures.TryGet(Key(current, PhotoQuality.Fit), out best))
@@ -258,17 +246,35 @@ internal sealed partial class PhotoScene : Scene
             {
                 if (view.Picture is not null)
                     view.Picture = null;
+                if (view.ImagePath is not null)
+                    view.ImagePath = null;
                 shownPath = current;
             }
             return;
         }
 
-        if (ReferenceEquals(view.Picture, best.Texture))
+        bool another = !PhotoFolder.PathComparer.Equals(shownPath, current);
+        if (!another && (view.Inspector.Source is not null || ReferenceEquals(view.Picture, best.Texture)))
             return;
 
-        bool another = !PhotoFolder.PathComparer.Equals(shownPath, current);
-        view.Picture = best.Texture;
-        view.PictureScale = best.Scale;
+        if (another)
+        {
+            view.ImagePath = current;
+            if (view.Inspector.Source is not null)
+                SyncHdrDisplay();
+        }
+
+        if (view.Inspector.Source is not null)
+        {
+            view.Picture = null;
+            view.PictureScale = 1.0f;
+        }
+        else
+        {
+            view.Picture = best.Texture;
+            view.PictureScale = best.Scale;
+        }
+
         if (another)
         {
             shownPath = current;

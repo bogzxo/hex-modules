@@ -10,13 +10,10 @@ using Horizon.UI.Drawing;
 
 namespace Hex.Module.Notebooks;
 
-/// <summary>A table a notebook shows, made as wide as what's in it the first time it's laid out in a module.</summary>
+/// <summary>A table a notebook shows; base <see cref="Table"/> defers <see cref="Table.FitColumns"/> and yields Ctrl+Wheel.</summary>
 internal sealed class NotebookTableView : Table
 {
     public bool Fitted { get; set; }
-    protected override bool UsesScrollSpeed => Horizon.Engine.GameEngine.Instance?.Input.Keyboard.Primary != true;
-
-    protected override bool OnScroll(float delta) => Horizon.Engine.GameEngine.Instance?.Input.Keyboard.Primary == true ? false : base.OnScroll(delta);
 }
 
 // Markdown written out with its tables drawn as tables, and a DataFrame's HTML as one too. Text round a table stays a
@@ -72,7 +69,7 @@ internal sealed partial class NotebookController
                 if (piece.Name is { } name && attachments[name] is System.Text.Json.Nodes.JsonObject bundle)
                 {
                     NotebookPicture? image = null;
-                    if (bundle["image/svg+xml"] is { } svg)
+                    if (GraphicsRender.Enabled && bundle["image/svg+xml"] is { } svg)
                         image = RenderedPicture(svg, density => GraphicsRender.Svg(NotebookFile.Text(svg), density), pictures, zoomed: true);
                     foreach (string mime in new[] { "image/png", "image/jpeg", "image/gif" })
                         if (image is null && bundle[mime] is { } data)
@@ -90,6 +87,30 @@ internal sealed partial class NotebookController
             return;
         }
 
+        if (pictures is not null && NotebookMermaid.MayHave(markdown))
+        {
+            foreach (NotebookMermaid.Piece piece in NotebookMermaid.Split(markdown))
+            {
+                if (piece.Mermaid)
+                {
+                    if (MermaidBlock(piece.Text, language, pictures) is { } diagram)
+                        into.Add(diagram);
+                    else
+                        into.Add(MarkdownLabel(NotebookMermaid.ToFencedBlock(piece.Text), language));
+                }
+                else if (!string.IsNullOrWhiteSpace(piece.Text))
+                {
+                    WriteTableAndMathMarkdown(into, piece.Text, language, pictures);
+                }
+            }
+            return;
+        }
+
+        WriteTableAndMathMarkdown(into, markdown, language, pictures);
+    }
+
+    private void WriteTableAndMathMarkdown(StackPanel into, string markdown, string language, List<NotebookPicture>? pictures)
+    {
         if (!markdown.Contains('|'))
         {
             WriteMathMarkdown(into, markdown, language, pictures);
@@ -114,8 +135,13 @@ internal sealed partial class NotebookController
 
     private void WriteMathMarkdown(StackPanel into, string markdown, string language, List<NotebookPicture>? pictures)
     {
+        if (!GraphicsRender.Enabled || pictures is null)
+        {
+            into.Add(MarkdownLabel(markdown, language));
+            return;
+        }
         var pieces = NotebookMath.Split(markdown);
-        if (pictures is null || !pieces.Any(piece => piece.Math))
+        if (!pieces.Any(piece => piece.Math))
         {
             into.Add(MarkdownLabel(markdown, language));
             return;
@@ -363,7 +389,7 @@ internal sealed partial class NotebookController
                         table.Size = table.Size with { Y = (Math.Min(table.Rows.Count, TABLE_ROWS) + 1) * TABLE_ROW * zoom + 10 };
                         table.Fitted = false;
                     }
-                    if (!table.Fitted && table.Module is not null)
+                    if (!table.Fitted)
                     {
                         table.FitColumns(48.0f * zoom, 280.0f * zoom);
                         table.Fitted = true;

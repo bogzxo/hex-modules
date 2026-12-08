@@ -14,22 +14,48 @@ internal sealed partial class HexDesigner
 {
     /* The inspector: one row per property of whatever is selected, each with an editor for the kind of value it is */
 
+    private UIComponent? lastInspectedComponent;
+    private readonly Dictionary<string, Action<IRuntimeValue>> editorUpdaters = new(StringComparer.Ordinal);
+
+    /// <summary>Updates existing inspector editor values in place after canvas drag/resize without tearing down controls or resetting scroll.</summary>
+    internal void SyncInspectorValuesInPlace()
+    {
+        if (document.Selected is not { } selected || !ReferenceEquals(selected, lastInspectedComponent) || editorUpdaters.Count == 0)
+        {
+            inspectorDirty = true;
+            return;
+        }
+
+        foreach (var (name, updater) in editorUpdaters)
+        {
+            if (HexDocument.TryRead(selected, name, out IRuntimeValue current))
+                updater(current);
+        }
+    }
+
     internal void RebuildInspector()
     {
         inspectorScroll.Visible = true;
 
+        bool sameTarget = ReferenceEquals(document.Selected, lastInspectedComponent);
+        float savedOffset = sameTarget ? inspectorScroll.Offset : 0.0f;
+
         editors.Clear();
+        editorUpdaters.Clear();
         inspectorRows.Clear();
         foreach (var child in inspector.Children.ToArray())
             inspector.Remove(child);
 
-        inspectorScroll.Offset = 0;
+        inspectorScroll.Offset = savedOffset;
 
         if (document.Selected is not { } selected)
         {
+            lastInspectedComponent = null;
             window.Hint(inspector, context.Strings.Said("designer_inspector.select_something"));
             return;
         }
+
+        lastInspectedComponent = selected;
 
         // With several things selected the rows are those of the one picked last, and what is changed in them is
         // changed for all of them that have such a thing to change
@@ -231,12 +257,67 @@ internal sealed partial class HexDesigner
     /// Helper method to add a row for a property, the row out of the inspector's template and its editor made inside of
     /// the room it leaves for one. A property with nothing to edit it with gets no row.
     /// </summary>
+    private bool HasMixedSelectionValue(UIComponent primary, string name)
+    {
+        if (document.Selection.Count <= 1 || !HexDocument.TryRead(primary, name, out IRuntimeValue baseVal))
+            return false;
+        string baseStr = baseVal.ToString() ?? string.Empty;
+        foreach (UIComponent other in document.Selection)
+        {
+            if (ReferenceEquals(other, primary)) continue;
+            if (HexDocument.TryRead(other, name, out IRuntimeValue otherVal) && !string.Equals(baseStr, otherVal.ToString() ?? string.Empty, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private readonly Dictionary<string, UIComponent> defaultKindSamples = new(StringComparer.Ordinal);
+
+    private bool TryGetDefaultPropertyValue(UIComponent target, string name, out IRuntimeValue defaultValue)
+    {
+        defaultValue = default!;
+        string? kind = UIModule.KindOf(target);
+        if (string.IsNullOrEmpty(kind))
+            return false;
+
+        if (!defaultKindSamples.TryGetValue(kind, out UIComponent? sample))
+        {
+            sample = UIModule.CreateDetached(kind);
+            if (sample is null)
+                return false;
+            defaultKindSamples[kind] = sample;
+        }
+
+        return HexDocument.TryRead(sample, name, out defaultValue);
+    }
+
+    private bool IsModifiedFromDefault(UIComponent target, string name, out IRuntimeValue? defaultValue)
+    {
+        defaultValue = null;
+        if (name is "name" or "kind")
+            return false;
+        if (!HexDocument.TryRead(target, name, out IRuntimeValue cur)
+            || !TryGetDefaultPropertyValue(target, name, out IRuntimeValue def))
+        {
+            return false;
+        }
+        defaultValue = def;
+        return !string.Equals(cur.ToString() ?? string.Empty, def.ToString() ?? string.Empty, StringComparison.Ordinal);
+    }
+
     private void AddRow(UIComponent section, string name, Func<StackPanel, UIComponent?> make)
     {
         var row = layout.Item(inspector, section);
 
         var caption = row.Get<Label>("caption");
-        caption.Text = FormatPropertyLabel(name);
+        UIComponent? sel = document.Selected;
+        bool mixed = sel is not null && HasMixedSelectionValue(sel, name);
+        IRuntimeValue? defaultValue = null;
+        bool modified = sel is not null && IsModifiedFromDefault(sel, name, out defaultValue);
+        string label = FormatPropertyLabel(name);
+        if (mixed) label += " *";
+        else if (modified) label = "[color:#60a5fa]•[/color] " + label;
+        caption.Text = label;
         caption.Size = caption.Size with { X = CaptionWidth };
 
         var room = row.Get<StackPanel>("editor");
@@ -246,9 +327,31 @@ internal sealed partial class HexDesigner
             return;
         }
 
+        // Right-click row to reset modified properties back to component default
+        if (sel is not null && defaultValue is not null)
+        {
+            UIComponent target = sel;
+            IRuntimeValue resetTo = defaultValue;
+            row.Get<UIComponent>("row").OnContextMenu = at =>
+            {
+                var menu = new Menu(FormatPropertyLabel(name));
+                menu.Add($"Reset to default ({resetTo})", () =>
+                {
+                    Set(target, name, resetTo);
+                    inspectorDirty = true;
+                    context.Notices.Say($"Reset {name} to default");
+                }, icon: "discard");
+                ContextMenu.Show(chrome, at, menu);
+            };
+        }
+
         // What the property does, on its name and on whatever is in the editor that has nothing of its own to say
-        string help = UIPropertyHelp.Describe(document.Selected is { } shown ? UIModule.KindOf(shown) : null, name);
-        caption.Tooltip = help;
+        string help = UIPropertyHelp.Describe(sel is { } shown ? UIModule.KindOf(shown) : null, name);
+        caption.Tooltip = mixed
+            ? $"{help}\n(Mixed values across {document.Selection.Count} selected components)"
+            : modified
+                ? $"{help}\n(Modified — right-click row to reset to default)"
+                : help;
         room.Tooltip = help;
         editors[name] = editor;
         inspectorRows[name] = (row.Get<UIComponent>("row"), section);
@@ -336,6 +439,125 @@ internal sealed partial class HexDesigner
                 return toggle;
             }
 
+            case StringValue text when name is "anchor" or "pivot":
+            {
+                // Visual 9-point Anchor/Pivot matrix paired with dropdown
+                var host = into.Add(new StackPanel
+                {
+                    Direction = UIDirection.Horizontal,
+                    Spacing = 6.0f,
+                    Size = new Vector2(EditorWidth, 54.0f)
+                });
+                var grid = host.Add(new GridPanel
+                {
+                    Columns = 3,
+                    Spacing = 2.0f,
+                    Size = new Vector2(54.0f, 54.0f)
+                });
+                string[] origins = ["top_left", "top", "top_right", "left", "center", "right", "bottom_left", "bottom", "bottom_right"];
+                var cells = new Button[9];
+                var choice = host.Add(new Dropdown
+                {
+                    Options = Choices.TryGetValue(name, out var ch) ? ch : origins,
+                    Value = text.Value,
+                    Size = new Vector2(MathF.Max(60.0f, EditorWidth - 60.0f), EDITOR_HEIGHT)
+                });
+
+                void SyncMatrix(string val)
+                {
+                    for (int k = 0; k < 9; k++)
+                    {
+                        bool on = string.Equals(origins[k], val, StringComparison.OrdinalIgnoreCase);
+                        cells[k].Selected = on;
+                        cells[k].Tone = on ? Horizon.UI.Skinning.UITone.Accent : Horizon.UI.Skinning.UITone.Neutral;
+                        cells[k].Tinted = on;
+                    }
+                }
+
+                for (int i = 0; i < 9; i++)
+                {
+                    string originVal = origins[i];
+                    cells[i] = grid.Add(new Button
+                    {
+                        Style = "button_flat",
+                        Animated = false,
+                        Tooltip = originVal.Replace('_', ' '),
+                        Size = new Vector2(16.0f, 16.0f),
+                        OnPressed = () =>
+                        {
+                            choice.Value = originVal;
+                            SyncMatrix(originVal);
+                            Set(target, name, new StringValue(originVal));
+                        }
+                    });
+                }
+
+                SyncMatrix(text.Value);
+                choice.OnChanged = chosen =>
+                {
+                    SyncMatrix(chosen);
+                    Set(target, name, new StringValue(chosen));
+                };
+                editorUpdaters[name] = updated =>
+                {
+                    if (updated is StringValue sv && !choice.IsOpen)
+                    {
+                        choice.Value = sv.Value;
+                        SyncMatrix(sv.Value);
+                    }
+                };
+                return host;
+            }
+
+            case StringValue text when name == "fill":
+            {
+                // Quick visual segmented stretch strip (None / H / V / Both)
+                var strip = into.Add(new StackPanel
+                {
+                    Direction = UIDirection.Horizontal,
+                    Spacing = 2.0f,
+                    Size = new Vector2(EditorWidth, EDITOR_HEIGHT)
+                });
+                (string Key, string Label)[] modes = [("none", "None"), ("horizontal", "H"), ("vertical", "V"), ("both", "Both")];
+                float btnW = MathF.Floor((EditorWidth - 6.0f) / 4.0f);
+                var buttons = new Button[4];
+
+                void SyncFill(string val)
+                {
+                    for (int k = 0; k < 4; k++)
+                    {
+                        bool on = string.Equals(modes[k].Key, val, StringComparison.OrdinalIgnoreCase);
+                        buttons[k].Selected = on;
+                        buttons[k].Tone = on ? Horizon.UI.Skinning.UITone.Accent : Horizon.UI.Skinning.UITone.Neutral;
+                        buttons[k].Tinted = on;
+                    }
+                }
+
+                for (int i = 0; i < 4; i++)
+                {
+                    string key = modes[i].Key;
+                    buttons[i] = strip.Add(new Button(modes[i].Label)
+                    {
+                        Style = "button_flat",
+                        Animated = false,
+                        Tooltip = $"Fill: {key}",
+                        Size = new Vector2(btnW, 24.0f),
+                        OnPressed = () =>
+                        {
+                            SyncFill(key);
+                            Set(target, name, new StringValue(key));
+                        }
+                    });
+                }
+
+                SyncFill(text.Value);
+                editorUpdaters[name] = updated =>
+                {
+                    if (updated is StringValue sv) SyncFill(sv.Value);
+                };
+                return strip;
+            }
+
             case StringValue text when Choices.TryGetValue(name, out var choices):
             {
                 var choice = Editor(EditorTemplate.Choice, into).Get<Dropdown>("choice");
@@ -343,6 +565,10 @@ internal sealed partial class HexDesigner
                 choice.Size = choice.Size with { X = EditorWidth };
                 choice.Value = text.Value;
                 choice.OnChanged = chosen => Set(target, name, new StringValue(chosen));
+                editorUpdaters[name] = updated =>
+                {
+                    if (updated is StringValue sv && !choice.IsOpen) choice.Value = sv.Value;
+                };
                 return choice;
             }
 
@@ -353,8 +579,7 @@ internal sealed partial class HexDesigner
                 box.Placeholder = PlaceholderFor(name);
                 box.Size = box.Size with { X = EditorWidth };
 
-                // A quote can't be written into a script, so one never gets as far as the component
-                box.OnChanged = typed => Set(target, name, new StringValue(typed.Replace('"', '\'')));
+                box.OnChanged = typed => Set(target, name, new StringValue(typed));
 
                 // What names a piece of the skin's art gets a button that shows the lot of it to pick from, the
                 // art of the skin the layouts are shown in and not the plain one the editor wears
@@ -369,7 +594,35 @@ internal sealed partial class HexDesigner
                         context.Notices.Say(context.Strings.Said("designer_inspector.property_is", ("property", name), ("chosen", chosen)));
                     });
                 }
+                else if (name == "icon")
+                {
+                    box.ButtonLabel = "...";
+                    box.Tooltip = "Pick a built-in Codicon";
+                    box.OnButtonPressed = () => ShowIconPickerMenu(box, target, name);
+                }
 
+                editorUpdaters[name] = updated =>
+                {
+                    if (updated is StringValue sv && !box.IsFocused) box.Text = sv.Value;
+                };
+                return box;
+            }
+
+            case ListValue listVal:
+            {
+                // Editable comma-separated array editor for options, tabs, items
+                string FormatItems(ListValue lv) => string.Join(", ", lv.Items.Select(item => item is StringValue sv ? sv.Value : item.ToString()));
+                var box = Editor(EditorTemplate.Text, into).Get<TextBox>("box");
+                box.Text = FormatItems(listVal);
+                box.Placeholder = "Item 1, Item 2, ...";
+                box.Size = box.Size with { X = EditorWidth };
+                box.OnSubmitted = typed =>
+                {
+                    var items = typed.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                        .Select(s => (IRuntimeValue)new StringValue(s))
+                        .ToList();
+                    Set(target, name, new ListValue(items));
+                };
                 return box;
             }
 
@@ -380,29 +633,88 @@ internal sealed partial class HexDesigner
 
                 // The rest of what is selected only takes the number that was changed, each keeps its other one.
                 // Setting the x of five things mustn't put them all at the same y
-                Number(made, "x", (EditorWidth - 4) / 2, current.X, x =>
+                NumberBox nx = Number(made, "x", (EditorWidth - 4) / 2, current.X, x =>
                 {
                     current.X = x;
                     Set(target, name, new Vector2Value(current), theirs => theirs is Vector2Value had ? new Vector2Value(had.Value with { X = x }) : null);
                 });
-                Number(made, "y", (EditorWidth - 4) / 2, current.Y, y =>
+                NumberBox ny = Number(made, "y", (EditorWidth - 4) / 2, current.Y, y =>
                 {
                     current.Y = y;
                     Set(target, name, new Vector2Value(current), theirs => theirs is Vector2Value had ? new Vector2Value(had.Value with { Y = y }) : null);
                 });
+                editorUpdaters[name] = updated =>
+                {
+                    if (updated is Vector2Value vv && !nx.IsFocused && !ny.IsFocused)
+                    {
+                        current = vv.Value;
+                        nx.Value = vv.Value.X;
+                        ny.Value = vv.Value.Y;
+                    }
+                };
                 return made.Get<StackPanel>("row");
             }
 
             case Vector4Value vector:
             {
-                // Colours go from 0 to 1, everything else with four numbers is edges in pixels. A colour is picked by eye
-                // on top, the numbers it comes to underneath for when they have to be exact
-                bool colour = name is "color" or "tint";
+                // Colours go from 0 to 1, everything else with four numbers is edges in pixels (L / T / R / B).
+                bool colour = IsColorProperty(name);
                 Vector4 current = vector.Value;
                 var made = Editor(colour ? EditorTemplate.Colour : EditorTemplate.Four, into);
                 var numbers = new NumberBox[4];
                 ColorPicker? picker = colour ? made.Get<ColorPicker>("picker") : null;
                 string[] parts = ["a", "b", "c", "d"];
+                string[] tips = colour ? ["Red", "Green", "Blue", "Alpha"] : ["Left", "Top", "Right", "Bottom"];
+
+                bool uniformEdges = false;
+                if (!colour && made.Get<StackPanel>("row") is { } edgeRow)
+                {
+                    float cellW = MathF.Floor((EditorWidth - 36) / 4);
+                    for (int i = 0; i < 4; i++)
+                    {
+                        int component = i;
+                        numbers[i] = Number(made, parts[i], cellW, current[i], changed =>
+                        {
+                            if (uniformEdges)
+                            {
+                                current = new Vector4(changed, changed, changed, changed);
+                                for (int k = 0; k < 4; k++)
+                                    if (k != component) numbers[k].Value = changed;
+                                Set(target, name, new Vector4Value(current));
+                            }
+                            else
+                            {
+                                current[component] = changed;
+                                Set(target, name, new Vector4Value(current), theirs =>
+                                {
+                                    if (theirs is not Vector4Value had) return null;
+                                    Vector4 kept = had.Value;
+                                    kept[component] = changed;
+                                    return new Vector4Value(kept);
+                                });
+                            }
+                        });
+                        numbers[i].Tooltip = tips[i];
+                        numbers[i].DragStep = 1.0f;
+                    }
+
+                    Button linkBtn = null!;
+                    linkBtn = edgeRow.Add(new Button
+                    {
+                        Icon = "link",
+                        Style = "button_flat",
+                        Animated = false,
+                        Tooltip = "Link all 4 edges (uniform padding)",
+                        Size = new Vector2(22.0f, 24.0f),
+                        OnPressed = () =>
+                        {
+                            uniformEdges = !uniformEdges;
+                            linkBtn.Selected = uniformEdges;
+                            linkBtn.Tone = uniformEdges ? Horizon.UI.Skinning.UITone.Accent : Horizon.UI.Skinning.UITone.Neutral;
+                        }
+                    });
+                    return edgeRow;
+                }
 
                 for (int i = 0; i < 4; i++)
                 {
@@ -420,14 +732,41 @@ internal sealed partial class HexDesigner
                             return new Vector4Value(kept);
                         });
                     });
-                    numbers[i].DragStep = colour ? 0.02f : 1.0f;
+                    numbers[i].Tooltip = tips[i];
+                    numbers[i].DragStep = 0.02f;
                 }
 
                 if (picker is null)
                     return made.Get<StackPanel>("row");
 
+                // Compact swatch + collapsible picker + skin token swatches (starts collapsed to keep inspector clean!)
+                StackPanel both = made.Get<StackPanel>("both");
                 picker.Size = new Vector2(EditorWidth, PICKER_HEIGHT);
                 picker.Color = current;
+                picker.Visible = false;
+
+                var swatchRow = new StackPanel
+                {
+                    Direction = UIDirection.Horizontal,
+                    Spacing = 4.0f,
+                    Size = new Vector2(EditorWidth, 24.0f)
+                };
+                Button swatchToggle = swatchRow.Add(new Button("Color Picker")
+                {
+                    Icon = "symbol-color",
+                    Style = "button_flat",
+                    Animated = false,
+                    Fill = UIFill.Horizontal,
+                    Size = new Vector2(EditorWidth, 24.0f),
+                    OnPressed = () =>
+                    {
+                        picker.Visible = !picker.Visible;
+                        context.Redraw();
+                    }
+                });
+                _ = swatchToggle;
+                both.Insert(0, swatchRow);
+
                 picker.OnChanged = picked =>
                 {
                     current = new Vector4(MathF.Round(picked.X, 3), MathF.Round(picked.Y, 3), MathF.Round(picked.Z, 3), MathF.Round(picked.W, 3));
@@ -436,7 +775,7 @@ internal sealed partial class HexDesigner
 
                     Set(target, name, new Vector4Value(current));
                 };
-                return made.Get<StackPanel>("both");
+                return both;
             }
 
             default:
@@ -452,8 +791,56 @@ internal sealed partial class HexDesigner
     /// What the rest of the selection gets, worked out of what each of them has now, for a change that is only to a
     /// part of the value (one number of a position). Null from it leaves that one alone, left out they all get the value.
     /// </param>
+    private static readonly (string Category, string[] Icons)[] IconCategories =
+    [
+        ("Actions", ["add", "edit", "trash", "save", "play", "debug-pause", "debug-stop", "refresh", "search", "copy", "discard", "redo", "check", "close"]),
+        ("Navigation", ["chevron-right", "chevron-down", "arrow-up", "arrow-down", "arrow-left", "arrow-right", "arrow-swap", "home", "compass", "zoom-in", "zoom-out"]),
+        ("Files & Media", ["folder", "folder-opened", "folder-library", "file", "file-code", "file-media", "package", "globe", "device-camera-video", "unmute", "mute"]),
+        ("Layout & Editor", ["layout", "layers", "list-tree", "split-horizontal", "device-desktop", "device-mobile", "magnet", "symbol-ruler", "symbol-color", "paintcan", "settings", "gear"]),
+        ("Status & Indicators", ["eye", "eye-closed", "lock", "unlock", "pin", "star", "bell", "info", "warning", "error", "flame", "plug", "terminal", "bookmark"])
+    ];
+
+    private void ShowIconPickerMenu(TextBox box, UIComponent target, string propertyName)
+    {
+        var menu = new Menu("Pick Icon");
+        menu.Add("(None)", () =>
+        {
+            box.Text = string.Empty;
+            Set(target, propertyName, new StringValue(string.Empty));
+        }, icon: "close");
+        menu.AddSeparator();
+
+        foreach (var (category, icons) in IconCategories)
+        {
+            var sub = new Menu(category);
+            foreach (string iconName in icons)
+            {
+                string captured = iconName;
+                sub.Add(captured, () =>
+                {
+                    box.Text = captured;
+                    Set(target, propertyName, new StringValue(captured));
+                }, icon: captured);
+            }
+            menu.Add(new MenuItem { Label = category, Icon = icons[0], Submenu = sub });
+        }
+
+        ContextMenu.Show(chrome, new Vector2(box.Bounds.Min.X, box.Bounds.Min.Y), menu);
+    }
+
+    internal static bool IsColorProperty(string name) =>
+        name is "color" or "tint" or "outline" or "accent"
+        || name.EndsWith("_color", StringComparison.Ordinal);
+
     internal void Set(UIComponent target, string name, IRuntimeValue value, Func<IRuntimeValue, IRuntimeValue?>? forOthers = null)
     {
+        if (target is Include && name == "file" && (value is not StringValue sv || string.IsNullOrWhiteSpace(sv.Value)))
+        {
+            context.Notices.Say("Include requires a layout file path.", error: true);
+            inspectorDirty = true;
+            return;
+        }
+
         if (HexDocument.Write(target, name, value) is { } problem)
         {
             context.Notices.Say(problem, error: true);

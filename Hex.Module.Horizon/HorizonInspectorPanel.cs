@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
@@ -27,38 +28,56 @@ internal sealed class HorizonInspectorPanel : Panel
     private readonly Func<string, string> said;
     private readonly Action wakeUi;
     private readonly Action<string>? onMutationError;
+    private readonly HorizonUndoStack? undoStack;
+    private readonly Func<long, HorizonSceneNode?>? sceneNodeLookup;
+    private readonly Action<Menu, Vector2>? showContextMenu;
+    private readonly Action? onStructureChanged;
 
-    private readonly InspectorHeader header;
-    private readonly Button backButton;
-    private readonly Label titleLabel;
-    private readonly Label subtitleLabel;
+    /// <summary>Invoked whenever a component property or component list is mutated in the inspector.</summary>
+    public event Action? SceneModified;
+
     private readonly ScrollPanel scroll;
     private readonly StackPanel body;
     private readonly Label emptyLabel;
+    private DockPane? dockPane;
 
     private readonly Stack<InspectTarget> history = [];
     private readonly Dictionary<string, MemberBinding> memberBindings = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsonNode?> lastKnownValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> recentMutationUntilTicks = new(StringComparer.Ordinal);
     private readonly Lock mutationChainLock = new();
     private Task mutationChain = Task.CompletedTask;
 
     private InspectTarget? currentTarget;
     private HorizonInspectedObject? currentObject;
-    private HorizonInspectedObject? pendingObject;
+    private List<HorizonInspectedObject> currentComponents = [];
+    private InspectedBundle? pendingBundle;
+    private readonly ConcurrentQueue<Action> pendingUiActions = new();
     private string schemaSignature = string.Empty;
     private float pollTimer;
     private int inspectInFlight;
+    private int sessionEpoch;
+
+    private sealed record InspectedBundle(HorizonInspectedObject Root, List<HorizonInspectedObject> Components);
 
     public HorizonInspectorPanel(
         HorizonSessionHost host,
         Func<string, string> said,
         Action wakeUi,
-        Action<string>? onMutationError = null)
+        Action<string>? onMutationError = null,
+        HorizonUndoStack? undoStack = null,
+        Func<long, HorizonSceneNode?>? sceneNodeLookup = null,
+        Action<Menu, Vector2>? showContextMenu = null,
+        Action? onStructureChanged = null)
     {
         this.host = host;
         this.said = said;
         this.wakeUi = wakeUi;
         this.onMutationError = onMutationError;
+        this.undoStack = undoStack;
+        this.sceneNodeLookup = sceneNodeLookup;
+        this.showContextMenu = showContextMenu;
+        this.onStructureChanged = onStructureChanged;
 
         Fill = UIFill.Vertical;
         Size = new Vector2(312.0f, 0.0f);
@@ -66,45 +85,11 @@ internal sealed class HorizonInspectorPanel : Panel
         Clip = true;
         Visible = false;
 
-        header = Add(new InspectorHeader { Size = new Vector2(0.0f, 26.0f) });
-
-        backButton = header.Add(new Button
-        {
-            Icon = "arrow-left",
-            Style = "button_flat",
-            Tone = UITone.Info,
-            Animated = false,
-            Tooltip = said("horizon.back"),
-            Size = new Vector2(24.0f, 24.0f),
-            Visible = false,
-            OnPressed = NavigateBack
-        });
-
-        titleLabel = header.Add(new Label
-        {
-            Fill = UIFill.Horizontal,
-            Align = Origin.Left,
-            TextScale = 0.135f,
-            Bold = true,
-            InkRole = UIInkRole.Primary,
-            Text = said("horizon.inspector"),
-            Size = new Vector2(0.0f, 24.0f)
-        });
-
-        subtitleLabel = Add(new Label
-        {
-            Fill = UIFill.Horizontal,
-            Align = Origin.Left,
-            TextScale = 0.115f,
-            InkRole = UIInkRole.Secondary,
-            Visible = false,
-            Size = new Vector2(0.0f, 18.0f)
-        });
-
         emptyLabel = Add(new Label
         {
             Fill = UIFill.Horizontal,
             Align = Origin.Center,
+            Wrap = true,
             TextScale = 0.125f,
             InkRole = UIInkRole.Muted,
             Text = said("horizon.select_to_inspect"),
@@ -124,41 +109,28 @@ internal sealed class HorizonInspectorPanel : Panel
             Spacing = 4.0f,
             Padding = new UIEdges(2.0f, 2.0f, 6.0f, 4.0f)
         });
+    }
 
-        header.Configure(backButton, titleLabel);
+    internal void AttachDockPane(DockPane pane)
+    {
+        dockPane = pane;
+        pane.LeadingActions =
+        [
+            new DockPaneAction(
+                icon: "arrow-left",
+                onPressed: NavigateBack,
+                tooltip: said("horizon.back"),
+                tone: UITone.Info,
+                isVisible: () => history.Count > 0)
+        ];
     }
 
     protected override Vector2 Measure(UISkin skin) => new Vector2(312.0f, 220.0f);
 
     protected override void Arrange(UIRect content)
     {
-        const float gap = 4.0f;
-        float top = content.Max.Y;
-
-        float headerH = MathF.Min(26.0f, MathF.Max(0.0f, top - content.Min.Y));
-        header.ArrangeTree(new UIRect(new Vector2(content.Min.X, top - headerH), new Vector2(content.Max.X, top)));
-        top = MathF.Max(content.Min.Y, top - headerH - gap);
-
-        if (subtitleLabel.Visible)
-        {
-            float subH = MathF.Min(18.0f, MathF.Max(0.0f, top - content.Min.Y));
-            subtitleLabel.ArrangeTree(new UIRect(new Vector2(content.Min.X, top - subH), new Vector2(content.Max.X, top)));
-            top = MathF.Max(content.Min.Y, top - subH - gap);
-        }
-        else
-        {
-            subtitleLabel.ArrangeTree(default);
-        }
-
-        var bodyRect = new UIRect(content.Min, new Vector2(content.Max.X, top));
-        scroll.ArrangeTree(bodyRect);
-        emptyLabel.ArrangeTree(bodyRect);
-    }
-
-    protected override void Paint(UIDrawList list)
-    {
-        list.Rect(Bounds, HorizonViewportView.PanelFillColor(list.Skin));
-        list.Rect(new UIRect(Bounds.Min, new Vector2(Bounds.Min.X + 1.0f, Bounds.Max.Y)), HorizonViewportView.DividerLineColor(list.Skin));
+        scroll.ArrangeTree(content);
+        emptyLabel.ArrangeTree(content);
     }
 
     public bool HasTarget => currentTarget is not null || currentObject is not null;
@@ -172,36 +144,56 @@ internal sealed class HorizonInspectorPanel : Panel
         RequestInspect(currentTarget);
     }
 
+    private void EnqueueUi(Action action)
+    {
+        pendingUiActions.Enqueue(action);
+        wakeUi();
+    }
+
+    internal void DrainUiActions()
+    {
+        while (pendingUiActions.TryDequeue(out Action? action))
+            action();
+    }
+
     public void ClearSessionState(bool crashed = false)
     {
+        Interlocked.Increment(ref sessionEpoch);
+        while (pendingUiActions.TryDequeue(out _)) { }
         history.Clear();
         currentTarget = null;
         currentObject = null;
-        pendingObject = null;
+        currentComponents.Clear();
+        pendingBundle = null;
         schemaSignature = string.Empty;
         memberBindings.Clear();
+        lastKnownValues.Clear();
         ClearChildren(body);
-        backButton.Visible = false;
-        subtitleLabel.Visible = false;
         scroll.Visible = false;
         emptyLabel.Text = crashed
             ? "Process ended — restart to inspect live entities"
             : said("horizon.select_to_inspect");
         emptyLabel.Visible = true;
-        titleLabel.Text = said("horizon.inspector");
+        if (dockPane is not null)
+        {
+            dockPane.Context = string.Empty;
+            dockPane.Subtitle = string.Empty;
+            dockPane.Invalidate();
+        }
     }
 
     public void UpdatePanel(float dt)
     {
+        DrainUiActions();
         FlushFocusLossCommits();
 
         if (!Visible || !IsShownInHierarchy)
             return;
 
-        if (Volatile.Read(ref pendingObject) is { } next)
+        if (Volatile.Read(ref pendingBundle) is { } next)
         {
-            pendingObject = null;
-            ApplyInspectedObject(next);
+            pendingBundle = null;
+            ApplyInspectedBundle(next.Root, next.Components);
         }
 
         HorizonBridgeServer? bridge = host.Bridge;
@@ -246,13 +238,33 @@ internal sealed class HorizonInspectorPanel : Panel
         if (Interlocked.CompareExchange(ref inspectInFlight, 1, 0) != 0)
             return;
 
+        HorizonSceneNode? nodeSnapshot = target.Path.Count == 0 ? sceneNodeLookup?.Invoke(target.Id) : null;
+        int epoch = Volatile.Read(ref sessionEpoch);
+
         _ = Task.Run(async () =>
         {
             try
             {
                 HorizonInspectedObject result = await bridge.InspectObjectAsync(target.Id, target.Path).ConfigureAwait(false);
-                Volatile.Write(ref pendingObject, result);
-                wakeUi();
+                var comps = new List<HorizonInspectedObject>();
+                if (result.Found && nodeSnapshot is { Components.Count: > 0 })
+                {
+                    for (int i = 0; i < nodeSnapshot.Components.Count; i++)
+                    {
+                        HorizonSceneComponent compRef = nodeSnapshot.Components[i];
+                        try
+                        {
+                            HorizonInspectedObject compObj = await bridge.InspectObjectAsync(compRef.Id, []).ConfigureAwait(false);
+                            if (compObj.Found) comps.Add(compObj);
+                        }
+                        catch { }
+                    }
+                }
+                if (epoch == Volatile.Read(ref sessionEpoch))
+                {
+                    Volatile.Write(ref pendingBundle, new InspectedBundle(result, comps));
+                    wakeUi();
+                }
             }
             catch
             {
@@ -264,75 +276,386 @@ internal sealed class HorizonInspectorPanel : Panel
         });
     }
 
-    internal Label SubtitleLabel => subtitleLabel;
+    internal string CurrentSubtitle => dockPane?.Subtitle ?? string.Empty;
     internal StackPanel BodyPanel => body;
 
-    internal void ApplyInspectedObject(HorizonInspectedObject obj)
+    internal void ApplyInspectedObject(HorizonInspectedObject obj) =>
+        ApplyInspectedBundle(obj, []);
+
+    private void ApplyInspectedBundle(HorizonInspectedObject obj, List<HorizonInspectedObject> components)
     {
         currentObject = obj;
-        backButton.Visible = history.Count > 0;
+        currentComponents = components;
 
         if (!obj.Found)
         {
             scroll.Visible = false;
             emptyLabel.Visible = true;
             emptyLabel.Text = obj.Error ?? said("horizon.select_to_inspect");
-            subtitleLabel.Visible = false;
+            if (dockPane is not null)
+            {
+                dockPane.Context = string.Empty;
+                dockPane.Subtitle = string.Empty;
+                dockPane.Invalidate();
+            }
             return;
         }
 
         emptyLabel.Visible = false;
         scroll.Visible = true;
-        titleLabel.Text = string.IsNullOrWhiteSpace(obj.Name) ? obj.ObjectType : obj.Name;
-
+        string contextName = string.IsNullOrWhiteSpace(obj.Name) ? obj.ObjectType : obj.Name;
         string pathSuffix = obj.Path.Count > 0 ? "  ·  " + string.Join(".", obj.Path) : string.Empty;
-        subtitleLabel.Color = null;
-        subtitleLabel.InkRole = UIInkRole.Secondary;
-        subtitleLabel.Text = string.IsNullOrEmpty(obj.Namespace)
+        string subtitle = string.IsNullOrEmpty(obj.Namespace)
             ? $"{obj.ObjectType}{pathSuffix}"
             : $"{obj.ObjectType} ({obj.Namespace}){pathSuffix}";
-        subtitleLabel.Visible = true;
+        if (dockPane is not null)
+        {
+            dockPane.Context = contextName;
+            dockPane.Subtitle = subtitle;
+            dockPane.Invalidate();
+        }
 
-        string nextSig = ComputeSignature(obj);
+        string nextSig = ComputeBundleSignature(obj, components);
         if (!string.Equals(nextSig, schemaSignature, StringComparison.Ordinal))
         {
             schemaSignature = nextSig;
-            RebuildMemberRows(obj);
+            RebuildBundleRows(obj, components);
         }
         else
         {
-            UpdateExistingRows(obj);
+            UpdateExistingBundleRows(obj, components);
         }
     }
 
-    private void RebuildMemberRows(HorizonInspectedObject obj)
+    private void RebuildBundleRows(HorizonInspectedObject obj, List<HorizonInspectedObject> components)
     {
         ClearChildren(body);
         memberBindings.Clear();
+        lastKnownValues.Clear();
 
         for (int i = 0; i < obj.Members.Count; i++)
         {
             HorizonInspectedMember member = obj.Members[i];
+            string key = BindingKey(obj.Id, member.Name);
+            lastKnownValues[key] = member.Value?.DeepClone();
             if (BuildMemberControl(obj.Id, obj.Path, member) is { } binding)
             {
                 body.Add(binding.Container);
-                memberBindings[member.Name] = binding;
+                memberBindings[key] = binding;
+            }
+        }
+
+        // Stacked Component Inspector cards when viewing an Entity at root level
+        bool isRootEntity = obj.Path.Count == 0 && (components.Count > 0 || sceneNodeLookup?.Invoke(obj.Id) is not null);
+        if (isRootEntity)
+        {
+            for (int c = 0; c < components.Count; c++)
+            {
+                HorizonInspectedObject comp = components[c];
+                string compTitle = string.IsNullOrWhiteSpace(comp.Name) ? comp.ObjectType : comp.Name;
+                bool startOpen = c < 3 || comp.ObjectType.Contains("Transform", StringComparison.OrdinalIgnoreCase);
+
+                var card = body.Add(new Collapsible(compTitle)
+                {
+                    Fill = UIFill.Horizontal,
+                    Expanded = startOpen,
+                    HeaderHeight = 24.0f
+                });
+
+                var compStack = card.Add(new StackPanel
+                {
+                    Direction = UIDirection.Vertical,
+                    Fill = UIFill.Horizontal,
+                    Spacing = 2.0f,
+                    Padding = new UIEdges(4.0f, 4.0f, 4.0f, 4.0f)
+                });
+
+                for (int m = 0; m < comp.Members.Count; m++)
+                {
+                    HorizonInspectedMember member = comp.Members[m];
+                    string key = BindingKey(comp.Id, member.Name);
+                    lastKnownValues[key] = member.Value?.DeepClone();
+                    if (BuildMemberControl(comp.Id, [], member) is { } binding)
+                    {
+                        compStack.Add(binding.Container);
+                        memberBindings[key] = binding;
+                    }
+                }
+
+                if (!comp.ObjectType.Contains("Transform", StringComparison.OrdinalIgnoreCase))
+                {
+                    long compId = comp.Id;
+                    string compName = compTitle;
+                    compStack.Add(new Button($"Remove {compName}")
+                    {
+                        Fill = UIFill.Horizontal,
+                        Size = new Vector2(0.0f, 22.0f),
+                        Icon = "trash",
+                        Style = "button_flat",
+                        Tone = UITone.Danger,
+                        Animated = false,
+                        OnPressed = () => RemoveAttachedComponent(compId)
+                    });
+                }
+            }
+
+            if (showContextMenu is not null)
+            {
+                long entityId = obj.Id;
+                Button addCompBtn = null!;
+                addCompBtn = body.Add(new Button("Add Component")
+                {
+                    Fill = UIFill.Horizontal,
+                    Size = new Vector2(0.0f, 26.0f),
+                    Icon = "add",
+                    Tone = UITone.Accent,
+                    Tinted = true,
+                    Animated = false,
+                    OnPressed = () => ShowAddComponentMenu(entityId, new Vector2(addCompBtn.Bounds.Min.X, addCompBtn.Bounds.Min.Y))
+                });
             }
         }
     }
 
-    private void UpdateExistingRows(HorizonInspectedObject obj)
+    private void UpdateExistingBundleRows(HorizonInspectedObject obj, List<HorizonInspectedObject> components)
     {
         long now = Stopwatch.GetTimestamp();
+        SyncObjectMembers(obj, now);
+        for (int c = 0; c < components.Count; c++)
+            SyncObjectMembers(components[c], now);
+    }
+
+    private void SyncObjectMembers(HorizonInspectedObject obj, long now)
+    {
         for (int i = 0; i < obj.Members.Count; i++)
         {
             HorizonInspectedMember member = obj.Members[i];
-            if (recentMutationUntilTicks.TryGetValue(member.Name, out long holdUntil) && now < holdUntil)
+            string key = BindingKey(obj.Id, member.Name);
+            if (recentMutationUntilTicks.TryGetValue(key, out long holdUntil) && now < holdUntil)
                 continue;
-            if (memberBindings.TryGetValue(member.Name, out MemberBinding? binding))
+            lastKnownValues[key] = member.Value?.DeepClone();
+            if (memberBindings.TryGetValue(key, out MemberBinding? binding))
                 binding.Sync(member);
         }
     }
+
+    private void ShowAddComponentMenu(long entityId, Vector2 at)
+    {
+        if (host.Bridge is not { IsConnected: true } bridge || showContextMenu is null)
+            return;
+
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                List<HorizonComponentTypeItem> types = await bridge.ListComponentTypesAsync().ConfigureAwait(false);
+                if (types.Count == 0 || epoch != Volatile.Read(ref sessionEpoch))
+                    return;
+
+                EnqueueUi(() =>
+                {
+                    if (epoch != Volatile.Read(ref sessionEpoch))
+                        return;
+
+                    var menu = new Menu("Add Component");
+                    foreach (IGrouping<string, HorizonComponentTypeItem> group in types.GroupBy(t => t.Category).OrderBy(g => g.Key))
+                    {
+                        var sub = new Menu(group.Key);
+                        foreach (HorizonComponentTypeItem item in group.OrderBy(i => i.ShortName))
+                        {
+                            string full = item.FullName;
+                            string shortName = item.ShortName;
+                            sub.Add(shortName, () => AddComponentToEntity(entityId, full, shortName), icon: "symbol-property");
+                        }
+                        menu.Add(new MenuItem { Label = group.Key, Icon = "extensions", Submenu = sub });
+                    }
+                    showContextMenu(menu, at);
+                });
+            }
+            catch { }
+        });
+    }
+
+    private void AddComponentToEntity(long entityId, string fullTypeName, string shortName)
+    {
+        if (host.Bridge is not { IsConnected: true } bridge) return;
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                long resolvedEntityId = undoStack?.ResolveId(entityId) ?? entityId;
+                HorizonEntityMutationResult res = await bridge.AddComponentAsync(resolvedEntityId, fullTypeName).ConfigureAwait(false);
+                if (res.Ok && res.Id > 0)
+                {
+                    long currentCompId = res.Id;
+                    EnqueueUi(() =>
+                    {
+                        if (epoch != Volatile.Read(ref sessionEpoch))
+                            return;
+                        SceneModified?.Invoke();
+                        undoStack?.Push(
+                            $"Add {shortName}",
+                            async () =>
+                            {
+                                long idToRemove = undoStack.ResolveId(Volatile.Read(ref currentCompId));
+                                HorizonEntityMutationResult rm = await bridge.RemoveComponentAsync(idToRemove).ConfigureAwait(false);
+                                if (rm.Ok)
+                                {
+                                    EnqueueUi(() =>
+                                    {
+                                        if (epoch != Volatile.Read(ref sessionEpoch)) return;
+                                        SceneModified?.Invoke();
+                                        onStructureChanged?.Invoke();
+                                        pollTimer = 0.0f;
+                                    });
+                                }
+                            },
+                            async () =>
+                            {
+                                long nextEntity = undoStack.ResolveId(resolvedEntityId);
+                                HorizonEntityMutationResult redoRes = await bridge.AddComponentAsync(nextEntity, fullTypeName).ConfigureAwait(false);
+                                if (redoRes.Ok && redoRes.Id > 0)
+                                {
+                                    long prev = Interlocked.Exchange(ref currentCompId, redoRes.Id);
+                                    undoStack.RemapId(prev, redoRes.Id);
+                                    EnqueueUi(() =>
+                                    {
+                                        if (epoch != Volatile.Read(ref sessionEpoch)) return;
+                                        SceneModified?.Invoke();
+                                        onStructureChanged?.Invoke();
+                                        pollTimer = 0.0f;
+                                    });
+                                }
+                            });
+                        onStructureChanged?.Invoke();
+                        pollTimer = 0.0f;
+                    });
+                }
+                else if (!res.Ok)
+                {
+                    EnqueueUi(() =>
+                    {
+                        if (epoch == Volatile.Read(ref sessionEpoch))
+                            onMutationError?.Invoke(res.Error ?? $"Could not add {shortName}.");
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                EnqueueUi(() =>
+                {
+                    if (epoch == Volatile.Read(ref sessionEpoch))
+                        onMutationError?.Invoke($"Could not add {shortName}: {ex.Message}");
+                });
+            }
+        });
+    }
+
+    private void RemoveAttachedComponent(long componentId)
+    {
+        if (host.Bridge is not { IsConnected: true } bridge) return;
+        int epoch = Volatile.Read(ref sessionEpoch);
+        long ownerEntityId = currentTarget?.Id ?? currentObject?.Id ?? 0;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HorizonInspectedObject? compSnap = null;
+                try
+                {
+                    HorizonInspectedObject inspected = await bridge.InspectObjectAsync(componentId, []).ConfigureAwait(false);
+                    if (inspected.Found)
+                        compSnap = inspected;
+                }
+                catch { }
+
+                HorizonEntityMutationResult res = await bridge.RemoveComponentAsync(componentId).ConfigureAwait(false);
+                if (res.Ok)
+                {
+                    List<(string Name, JsonNode? Value)>? memberSnapshots = null;
+                    string compTypeName = string.Empty;
+                    string compDisplayName = "Component";
+                    if (compSnap is not null && ownerEntityId > 0)
+                    {
+                        compTypeName = string.IsNullOrEmpty(compSnap.Namespace)
+                            ? compSnap.ObjectType
+                            : $"{compSnap.Namespace}.{compSnap.ObjectType}";
+                        compDisplayName = string.IsNullOrWhiteSpace(compSnap.Name) ? compSnap.ObjectType : compSnap.Name;
+                        memberSnapshots = [];
+                        for (int i = 0; i < compSnap.Members.Count; i++)
+                        {
+                            HorizonInspectedMember m = compSnap.Members[i];
+                            if (m.Writable && m.Kind is not ("object" or "collection" or "readonly"))
+                                memberSnapshots.Add((m.Name, m.Value?.DeepClone()));
+                        }
+                    }
+
+                    long currentCompId = componentId;
+                    EnqueueUi(() =>
+                    {
+                        if (epoch != Volatile.Read(ref sessionEpoch))
+                            return;
+                        SceneModified?.Invoke();
+                        if (undoStack is not null && !string.IsNullOrEmpty(compTypeName) && ownerEntityId > 0)
+                        {
+                            undoStack.Push(
+                                $"Remove {compDisplayName}",
+                                async () =>
+                                {
+                                    long resolvedEntity = undoStack.ResolveId(ownerEntityId);
+                                    HorizonEntityMutationResult added = await bridge.AddComponentAsync(resolvedEntity, compTypeName).ConfigureAwait(false);
+                                    if (added.Ok && added.Id > 0)
+                                    {
+                                        if (memberSnapshots is not null)
+                                        {
+                                            for (int i = 0; i < memberSnapshots.Count; i++)
+                                            {
+                                                try
+                                                {
+                                                    await bridge.SetMemberAsync(added.Id, null, memberSnapshots[i].Name, memberSnapshots[i].Value?.DeepClone()).ConfigureAwait(false);
+                                                }
+                                                catch { }
+                                            }
+                                        }
+                                        long prev = Interlocked.Exchange(ref currentCompId, added.Id);
+                                        undoStack.RemapId(prev, added.Id);
+                                        EnqueueUi(() =>
+                                        {
+                                            if (epoch != Volatile.Read(ref sessionEpoch)) return;
+                                            SceneModified?.Invoke();
+                                            onStructureChanged?.Invoke();
+                                            pollTimer = 0.0f;
+                                        });
+                                    }
+                                },
+                                async () =>
+                                {
+                                    long idToRemove = undoStack.ResolveId(Volatile.Read(ref currentCompId));
+                                    HorizonEntityMutationResult rm = await bridge.RemoveComponentAsync(idToRemove).ConfigureAwait(false);
+                                    if (rm.Ok)
+                                    {
+                                        EnqueueUi(() =>
+                                        {
+                                            if (epoch != Volatile.Read(ref sessionEpoch)) return;
+                                            SceneModified?.Invoke();
+                                            onStructureChanged?.Invoke();
+                                            pollTimer = 0.0f;
+                                        });
+                                    }
+                                });
+                        }
+                        onStructureChanged?.Invoke();
+                        pollTimer = 0.0f;
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    private static string BindingKey(long objectId, string memberName) => $"{objectId}:{memberName}";
 
     private MemberBinding? BuildMemberControl(long objId, IReadOnlyList<string> basePath, HorizonInspectedMember member)
     {
@@ -637,32 +960,59 @@ internal sealed class HorizonInspectorPanel : Panel
                     Spacing = 4.0f
                 });
                 var boxes = new NumberBox[count];
+                var lastSent = new float[count];
+                bool hadFocus = false;
                 float boxWidth = MathF.Floor((284.0f - 4.0f * (count - 1)) / count);
+                void FlushVec(bool force = false)
+                {
+                    bool changed = force;
+                    var payload = new JsonObject();
+                    for (int k = 0; k < count; k++)
+                    {
+                        float v = boxes[k].TryParseValue(boxes[k].Text, out float parsed) ? parsed : boxes[k].Value;
+                        if (MathF.Abs(v - lastSent[k]) > 1e-6f) changed = true;
+                        payload[keys[k]] = v;
+                    }
+                    if (!changed) return;
+                    for (int k = 0; k < count; k++)
+                        lastSent[k] = payload[keys[k]]!.GetValue<float>();
+                    SendMutation(objId, basePath, member.Name, payload);
+                }
                 for (int i = 0; i < count; i++)
                 {
                     float initial = TryReadJsonObjectFloat(member.Value, keys[i]);
+                    lastSent[i] = initial;
                     boxes[i] = line.Add(new NumberBox(initial)
                     {
                         Size = new Vector2(boxWidth, 22.0f),
                         DragStep = 0.1f
                     });
-                    boxes[i].OnValueChanged = _ =>
-                    {
-                        var payload = new JsonObject();
-                        for (int k = 0; k < count; k++)
-                            payload[keys[k]] = boxes[k].Value;
-                        SendMutation(objId, basePath, member.Name, payload);
-                    };
+                    boxes[i].OnValueChanged = _ => FlushVec(force: true);
                 }
-                return new MemberBinding(row, updated =>
-                {
-                    for (int i = 0; i < count; i++)
+                return new MemberBinding(
+                    row,
+                    updated =>
                     {
-                        if (boxes[i].IsFocused) return;
-                    }
-                    for (int i = 0; i < count; i++)
-                        boxes[i].Value = TryReadJsonObjectFloat(updated.Value, keys[i]);
-                });
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (boxes[i].IsFocused) return;
+                        }
+                        for (int i = 0; i < count; i++)
+                        {
+                            float nv = TryReadJsonObjectFloat(updated.Value, keys[i]);
+                            lastSent[i] = nv;
+                            boxes[i].Value = nv;
+                        }
+                    },
+                    onTick: () =>
+                    {
+                        bool anyFocused = false;
+                        for (int i = 0; i < count; i++)
+                            if (boxes[i].IsFocused) anyFocused = true;
+                        if (anyFocused) hadFocus = true;
+                        else if (hadFocus) { hadFocus = false; FlushVec(); }
+                    },
+                    commitPending: () => FlushVec());
             }
 
             case "color":
@@ -725,20 +1075,28 @@ internal sealed class HorizonInspectorPanel : Panel
                 }
 
                 bool syncing = false;
+                bool hadFocus = false;
+                Vector4 lastSentColor = initialColor;
+                void FlushColor(bool force = false)
+                {
+                    float r = boxes[0].TryParseValue(boxes[0].Text, out float pr) ? pr : boxes[0].Value;
+                    float g = boxes[1].TryParseValue(boxes[1].Text, out float pg) ? pg : boxes[1].Value;
+                    float b = boxes[2].TryParseValue(boxes[2].Text, out float pb) ? pb : boxes[2].Value;
+                    float a = count == 4 ? (boxes[3].TryParseValue(boxes[3].Text, out float pa) ? pa : boxes[3].Value) : 1.0f;
+                    var c = new Vector4(r, g, b, a);
+                    if (!force && Vector4.DistanceSquared(c, lastSentColor) <= 1e-8f) return;
+                    lastSentColor = c;
+                    syncing = true;
+                    picker.Color = c;
+                    syncing = false;
+                    EmitColor(c);
+                }
                 for (int i = 0; i < count; i++)
                 {
                     boxes[i].OnValueChanged = _ =>
                     {
                         if (syncing) return;
-                        syncing = true;
-                        var c = new Vector4(
-                            boxes[0].Value,
-                            boxes[1].Value,
-                            boxes[2].Value,
-                            count == 4 ? boxes[3].Value : 1.0f);
-                        picker.Color = c;
-                        syncing = false;
-                        EmitColor(c);
+                        FlushColor(force: true);
                     };
                 }
 
@@ -746,6 +1104,7 @@ internal sealed class HorizonInspectorPanel : Panel
                 {
                     if (syncing) return;
                     syncing = true;
+                    lastSentColor = c;
                     boxes[0].Value = c.X;
                     boxes[1].Value = c.Y;
                     boxes[2].Value = c.Z;
@@ -755,25 +1114,37 @@ internal sealed class HorizonInspectorPanel : Panel
                     EmitColor(c);
                 };
 
-                return new MemberBinding(row, updated =>
-                {
-                    for (int i = 0; i < count; i++)
+                return new MemberBinding(
+                    row,
+                    updated =>
                     {
-                        if (boxes[i].IsFocused) return;
-                    }
-                    if (picker.Visible && picker.IsHovered && Module?.Compositor.Pointer.Down == true)
-                        return;
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (boxes[i].IsFocused) return;
+                        }
+                        if (picker.Visible && picker.IsHovered && Module?.Compositor.Pointer.Down == true)
+                            return;
 
-                    Vector4 nc = ReadColorVector(updated.Value, usesRgbaKeys, count);
-                    syncing = true;
-                    boxes[0].Value = nc.X;
-                    boxes[1].Value = nc.Y;
-                    boxes[2].Value = nc.Z;
-                    if (count == 4)
-                        boxes[3].Value = nc.W;
-                    picker.Color = nc;
-                    syncing = false;
-                });
+                        Vector4 nc = ReadColorVector(updated.Value, usesRgbaKeys, count);
+                        lastSentColor = nc;
+                        syncing = true;
+                        boxes[0].Value = nc.X;
+                        boxes[1].Value = nc.Y;
+                        boxes[2].Value = nc.Z;
+                        if (count == 4)
+                            boxes[3].Value = nc.W;
+                        picker.Color = nc;
+                        syncing = false;
+                    },
+                    onTick: () =>
+                    {
+                        bool anyFocused = false;
+                        for (int i = 0; i < count; i++)
+                            if (boxes[i].IsFocused) anyFocused = true;
+                        if (anyFocused) hadFocus = true;
+                        else if (hadFocus) { hadFocus = false; FlushColor(); }
+                    },
+                    commitPending: () => FlushColor());
             }
 
             default:
@@ -805,8 +1176,42 @@ internal sealed class HorizonInspectorPanel : Panel
         if (host.Bridge is not { IsConnected: true } bridge)
             return;
 
-        recentMutationUntilTicks[member] = Stopwatch.GetTimestamp() + (long)(0.75 * Stopwatch.Frequency);
+        string key = BindingKey(id, member);
+        JsonNode? previousValue = lastKnownValues.TryGetValue(key, out JsonNode? prev) ? prev?.DeepClone() : null;
+        JsonNode? nextValue = value?.DeepClone();
+        lastKnownValues[key] = nextValue?.DeepClone();
+        recentMutationUntilTicks[key] = Stopwatch.GetTimestamp() + (long)(0.75 * Stopwatch.Frequency);
         IReadOnlyList<string>? pathCopy = path.Count > 0 ? [.. path] : null;
+
+        int epoch = Volatile.Read(ref sessionEpoch);
+        if (undoStack is not null && previousValue is not null)
+        {
+            string coalesceKey = $"member:{id}:{string.Join('.', path)}:{member}";
+            undoStack.Push(
+                $"Edit {member}",
+                async () =>
+                {
+                    long resolvedId = undoStack.ResolveId(id);
+                    await bridge.SetMemberAsync(resolvedId, pathCopy, member, previousValue.DeepClone()).ConfigureAwait(false);
+                    EnqueueUi(() =>
+                    {
+                        if (epoch == Volatile.Read(ref sessionEpoch))
+                            pollTimer = 0.0f;
+                    });
+                },
+                async () =>
+                {
+                    long resolvedId = undoStack.ResolveId(id);
+                    await bridge.SetMemberAsync(resolvedId, pathCopy, member, nextValue?.DeepClone()).ConfigureAwait(false);
+                    EnqueueUi(() =>
+                    {
+                        if (epoch == Volatile.Read(ref sessionEpoch))
+                            pollTimer = 0.0f;
+                    });
+                },
+                coalesceKey);
+        }
+
         lock (mutationChainLock)
         {
             mutationChain = mutationChain.ContinueWith(
@@ -814,17 +1219,30 @@ internal sealed class HorizonInspectorPanel : Panel
                 {
                     try
                     {
-                        HorizonSetMemberResult res = await bridge.SetMemberAsync(id, pathCopy, member, value).ConfigureAwait(false);
-                        if (!res.Ok)
+                        long resolvedId = undoStack?.ResolveId(id) ?? id;
+                        HorizonSetMemberResult res = await bridge.SetMemberAsync(resolvedId, pathCopy, member, value).ConfigureAwait(false);
+                        EnqueueUi(() =>
                         {
-                            onMutationError?.Invoke(res.Error ?? $"Could not set {member}.");
-                            pollTimer = 0.0f;
-                            wakeUi();
-                        }
+                            if (epoch != Volatile.Read(ref sessionEpoch))
+                                return;
+                            if (res.Ok)
+                            {
+                                SceneModified?.Invoke();
+                            }
+                            else
+                            {
+                                onMutationError?.Invoke(res.Error ?? $"Could not set {member}.");
+                                pollTimer = 0.0f;
+                            }
+                        });
                     }
                     catch (Exception ex)
                     {
-                        onMutationError?.Invoke($"Could not set {member}: {ex.Message}");
+                        EnqueueUi(() =>
+                        {
+                            if (epoch == Volatile.Read(ref sessionEpoch))
+                                onMutationError?.Invoke($"Could not set {member}: {ex.Message}");
+                        });
                     }
                 },
                 CancellationToken.None,
@@ -848,11 +1266,22 @@ internal sealed class HorizonInspectorPanel : Panel
     protected override void OnSkinChanged(UISkin skin)
     {
         base.OnSkinChanged(skin);
-        titleLabel.InkRole = UIInkRole.Primary;
-        subtitleLabel.InkRole = UIInkRole.Secondary;
-        subtitleLabel.Color = null;
         emptyLabel.InkRole = UIInkRole.Muted;
         wakeUi();
+    }
+
+    private static string ComputeBundleSignature(HorizonInspectedObject obj, List<HorizonInspectedObject> components)
+    {
+        if (components.Count == 0)
+            return ComputeSignature(obj);
+
+        var sb = new System.Text.StringBuilder(ComputeSignature(obj));
+        for (int i = 0; i < components.Count; i++)
+        {
+            sb.Append("##");
+            sb.Append(ComputeSignature(components[i]));
+        }
+        return sb.ToString();
     }
 
     private static string ComputeSignature(HorizonInspectedObject obj)
@@ -916,44 +1345,5 @@ internal sealed class HorizonInspectorPanel : Panel
     {
         while (container.Children.Count > 0)
             container.Remove(container.Children[^1]);
-    }
-
-    private sealed class InspectorHeader : Panel
-    {
-        private Button? back;
-        private Label? title;
-
-        public void Configure(Button backBtn, Label titleLabel)
-        {
-            back = backBtn;
-            title = titleLabel;
-        }
-
-        protected override Vector2 Measure(UISkin skin) => new(300.0f, 26.0f);
-
-        protected override void Arrange(UIRect content)
-        {
-            const float gap = 4.0f;
-            float leftCursor = content.Min.X;
-
-            if (back is { Visible: true })
-            {
-                float w = MathF.Min(24.0f, MathF.Max(0.0f, content.Max.X - leftCursor));
-                float h = MathF.Min(24.0f, content.Height);
-                back.ArrangeTree(UIRect.FromCenter(new Vector2(leftCursor + w * 0.5f, content.Center.Y), new Vector2(w, h)));
-                leftCursor += w + gap;
-            }
-            else
-            {
-                back?.ArrangeTree(default);
-            }
-
-            if (title is not null)
-            {
-                float titleW = MathF.Max(0.0f, content.Max.X - leftCursor);
-                float titleH = MathF.Min(24.0f, content.Height);
-                title.ArrangeTree(UIRect.FromCenter(new Vector2(leftCursor + titleW * 0.5f, content.Center.Y), new Vector2(titleW, titleH)));
-            }
-        }
     }
 }

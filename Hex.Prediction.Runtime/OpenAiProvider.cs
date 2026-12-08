@@ -93,9 +93,11 @@ internal sealed class OpenAiProvider(HttpClient http, Uri api, string model, str
     // thinks. Leaving the loop early disposes the stream, which closes the connection
     private async IAsyncEnumerable<string> Chat(IReadOnlyList<ChatTurn> turns, int maxTokens, [EnumeratorCancellation] CancellationToken cancel)
     {
-        var chat = new OpenAiChat(http, OpenAiChat.Url(api.ToString()) ?? api, model, key)
+        Uri chatApi = OpenAiChat.Url(api.ToString()) ?? api;
+        bool llama = CachePrompt || PredictionProviders.IsLocal(chatApi);
+        var chat = new OpenAiChat(http, chatApi, model, key)
         {
-            Tuning = Tuning with { Thinking = PredictionTuning.THINK_OFF },
+            Tuning = llama ? Tuning with { Thinking = PredictionTuning.THINK_OFF } : Tuning,
             MaxTokens = maxTokens,
             CachePrompt = CachePrompt,
             Slot = Slot,

@@ -8,11 +8,10 @@ internal sealed partial class HexLink
     internal void WorkspaceMoved() =>
         LazyInitializer.EnsureInitialized(ref workspaceNotices, () => new HexLinkCoalesce(TimeSpan.FromMilliseconds(500), SendWorkspaceNotice)).Poke();
 
-    private Task SendWorkspaceNotice()
+    private async Task SendWorkspaceNotice()
     {
         foreach (Joined joined in All())
             if (HexLinkAllowed.Has(joined.Host.Rights, HexLinkRights.View))
-                joined.Session.Tell("workspace/changed", new());
-        return Task.CompletedTask;
+                await joined.Session.TellAsync("workspace/changed", new()).ConfigureAwait(false);
     }
 }

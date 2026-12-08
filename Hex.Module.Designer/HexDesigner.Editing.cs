@@ -32,12 +32,147 @@ internal sealed partial class HexDesigner
 
     private void AddComponentOf(string kind)
     {
+        if (kind == "include")
+        {
+            PromptAddInclude(ContainerForNew());
+            return;
+        }
+
         if (document.Add(kind, ContainerForNew()) is { } added)
         {
             browsing = false;
             Select(added);
             treeDirty = codeDirty = true;
         }
+    }
+
+    internal static bool CanUseIncludeFile(string? layoutPath, string? includeFilePath, out string relativePath, out string problem)
+    {
+        relativePath = string.Empty;
+        problem = string.Empty;
+        string trimmed = (includeFilePath ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+        {
+            problem = "Include requires a .hor layout file path.";
+            return false;
+        }
+
+        string fullTarget;
+        try
+        {
+            if (Path.IsPathRooted(trimmed))
+                fullTarget = Path.GetFullPath(trimmed);
+            else if (!string.IsNullOrEmpty(layoutPath))
+                fullTarget = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(layoutPath)) ?? string.Empty, trimmed));
+            else
+                fullTarget = Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex)
+        {
+            problem = $"Invalid include path: {ex.Message}";
+            return false;
+        }
+
+        if (!File.Exists(fullTarget))
+        {
+            problem = $"Included layout '{trimmed}' does not exist.";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(layoutPath) && PlatformPaths.Same(fullTarget, layoutPath))
+        {
+            problem = "A layout cannot include itself.";
+            return false;
+        }
+
+        string? baseDir = !string.IsNullOrEmpty(layoutPath)
+            ? Path.GetDirectoryName(Path.GetFullPath(layoutPath))
+            : null;
+        relativePath = !string.IsNullOrEmpty(baseDir)
+            ? Path.GetRelativePath(baseDir, fullTarget).Replace('\\', '/')
+            : fullTarget.Replace('\\', '/');
+        return true;
+    }
+
+    internal UIComponent? TryAddIncludeWithFile(HexDocument targetDoc, UIComponent? container, string filePath, Vector2? dropPosition, out string problem)
+    {
+        string? layoutPath = targetDoc.Path;
+        if (!string.IsNullOrEmpty(layoutPath))
+        {
+            if (!CanUseIncludeFile(layoutPath, filePath, out string rel, out problem))
+                return null;
+            filePath = rel;
+        }
+        else
+        {
+            string fallbackDir = string.IsNullOrEmpty(targetDoc.FallbackDirectory) ? context.Windows.BrowseFolder : targetDoc.FallbackDirectory;
+            string probeLayout = Path.Combine(fallbackDir, "__untitled__.hor");
+            if (!CanUseIncludeFile(probeLayout, filePath, out string rel, out problem))
+                return null;
+            filePath = rel;
+        }
+
+        UIComponent? targetContainer = container is not null && container.Module == targetDoc.Module ? container : null;
+        if (targetDoc.Add("include", targetContainer) is not Include added)
+        {
+            problem = "Could not create include component.";
+            return null;
+        }
+
+        added.File = filePath;
+        if (dropPosition is { } pos)
+        {
+            Vector2 targetPos = targetContainer is not null ? pos - targetContainer.Bounds.Center : pos;
+            if (settings.Snap > 0.0f)
+                targetPos = new Vector2(MathF.Round(targetPos.X / settings.Snap) * settings.Snap, MathF.Round(targetPos.Y / settings.Snap) * settings.Snap);
+            added.Position = targetPos;
+        }
+
+        if (targetDoc.RefreshPreviews() is { } previewError)
+        {
+            targetDoc.Remove(added);
+            problem = previewError;
+            return null;
+        }
+
+        problem = string.Empty;
+        return added;
+    }
+
+    private void PromptAddInclude(UIComponent? container, Vector2? dropPosition = null)
+    {
+        HexDocument targetDoc = document;
+        string folder = targetDoc.Path is { } path
+            ? Path.GetDirectoryName(Path.GetFullPath(path)) ?? targetDoc.FallbackDirectory
+            : targetDoc.FallbackDirectory;
+        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+            folder = context.Windows.BrowseFolder;
+
+        context.Windows.ChooseFile("Include Layout", folder, [("Horizon Layout", "*.hor")], picked =>
+        {
+            if (!context.Documents.All.Contains(targetDoc))
+                return;
+
+            if (TryAddIncludeWithFile(targetDoc, container, picked, dropPosition, out string problem) is not { } added)
+            {
+                context.Notices.Say(problem, error: true);
+                return;
+            }
+
+            if (targetDoc == document)
+            {
+                browsing = false;
+                Select(added);
+                treeDirty = codeDirty = inspectorDirty = true;
+                recordPending = true;
+                settleTimer = 0.0f;
+            }
+            else
+            {
+                targetDoc.Modified = targetDoc.GenerateCode() != targetDoc.SavedCode;
+                tabsDirty = true;
+            }
+        });
     }
 
     /// <summary>
@@ -102,6 +237,7 @@ internal sealed partial class HexDesigner
             return;
 
         clipboard = document.Copy(copied);
+        try { UIClipboard.Copy(clipboard); } catch { }
         context.Notices.Say(copied.Count == 1
             ? context.Strings.Said("designer_editing.copied_one", ("name", document.NameOf(copied[0])))
             : context.Strings.Said("designer_editing.copied_many", ("count", copied.Count.ToString())));
@@ -119,13 +255,14 @@ internal sealed partial class HexDesigner
 
     private void Paste()
     {
-        if (clipboard.Length == 0)
+        string source = clipboard;
+        if (source.Length == 0)
         {
             context.Notices.Say(context.Strings.Said("designer_editing.nothing_copied"));
             return;
         }
 
-        var made = document.Paste(clipboard, ContainerForNew(), out string problem);
+        var made = document.Paste(source, ContainerForNew(), out string problem);
         if (made.Count == 0)
         {
             context.Notices.Say(context.Strings.Said("designer_editing.paste_failed", ("problem", problem)), error: true);
@@ -263,6 +400,8 @@ internal sealed partial class HexDesigner
     /// <summary>Notes the layout as a step to come back to once a change has been left alone for a moment with the pointer up.</summary>
     internal void UpdateRecord(float dt)
     {
+        TickSplitCodeAutoApply(dt);
+
         if (recordPending && !compositor.Pointer.Down && (settleTimer -= dt) <= 0.0f)
         {
             recordPending = false;

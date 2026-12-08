@@ -30,6 +30,8 @@ internal sealed partial class HexDesigner
     /// </summary>
     internal void MarkSelection()
     {
+        FlushSplitCodeIfDocumentChanged();
+
         stage.Highlighted = document.Selected;
         stage.Highlights = [.. document.Selection];
 
@@ -414,8 +416,8 @@ internal sealed partial class HexDesigner
     /// </summary>
     internal void AddDesignerCommands()
     {
-        Func<bool> design = () => LayoutTools;
-        Func<bool> some = () => LayoutTools && document.Selected is not null;
+        Func<bool> design = () => window.InDawnDesigner;
+        Func<bool> some = () => window.InDawnDesigner && document.Selected is not null;
 
         // The clipboard, which a text box keeps for itself while it is being typed into
         commands.Add("Edit/clipboard", context.Strings.Said("designer_selection.cut"), CutSelected, "Ctrl+X", "diff-removed", UIKeyUse.Bound).IsVisible = design;
@@ -424,8 +426,8 @@ internal sealed partial class HexDesigner
         commands.Add("Edit/clipboard", context.Strings.Said("designer_selection.duplicate"), DuplicateSelected, "Ctrl+D", "clone", UIKeyUse.Bound).IsVisible = design;
         commands.Add("Edit/clipboard", context.Strings.Said("designer_selection.delete"), DeleteAll, "Del", "trash", UIKeyUse.Bound).IsVisible = design;
 
-        commands.Add("View/appearance/look:zoom", context.Strings.Said("designer_selection.zoom_in"), () => ZoomCanvas(ZOOM_STEP * ZOOM_STEP, canvas.Bounds.Center), "Ctrl+=", "zoom-in").IsVisible = design;
-        commands.Add("View/appearance/look:zoom", context.Strings.Said("designer_selection.zoom_out"), () => ZoomCanvas(1.0f / (ZOOM_STEP * ZOOM_STEP), canvas.Bounds.Center), "Ctrl+-", "zoom-out").IsVisible = design;
+        commands.Add("View/appearance/look:zoom", context.Strings.Said("designer_selection.zoom_in"), () => ZoomCanvas(ZOOM_STEP * ZOOM_STEP, CanvasDesignArea().Center), "Ctrl+=", "zoom-in").IsVisible = design;
+        commands.Add("View/appearance/look:zoom", context.Strings.Said("designer_selection.zoom_out"), () => ZoomCanvas(1.0f / (ZOOM_STEP * ZOOM_STEP), CanvasDesignArea().Center), "Ctrl+-", "zoom-out").IsVisible = design;
         commands.Add("View/appearance/look:zoom", context.Strings.Said("designer_selection.zoom_to_fit"), ZoomToFit, "Ctrl+0", "screen-full").IsVisible = design;
         commands.Add("View/appearance/look:zoom", context.Strings.Said("designer_selection.actual_size"), ZoomToActualSize, "Ctrl+1", "screen-normal", UIKeyUse.Bound).IsVisible = design;
 
@@ -456,28 +458,41 @@ internal sealed partial class HexDesigner
         commands.Add("Layout/select", context.Strings.Said("designer_selection.show_code"), ShowSelectedCode, "F12", "code", UIKeyUse.Bound).IsEnabled = some;
         commands.Add("Layout/select", context.Strings.Said("designer_texts.go_to_text"), GoToSelectedText, "Ctrl+F12", "symbol-key", UIKeyUse.Bound).IsEnabled = some;
         commands.Add("Layout/select", context.Strings.Said("designer_texts.edit_text"), EditSelectedText, "Enter", "edit", UIKeyUse.Bound).IsEnabled =
-            () => LayoutTools && document.Selected is { } selected && TextOf(selected) is not null;
+            () => window.InDawnDesigner && document.Selected is { } selected && TextOf(selected) is not null;
         FillScreenMenu(commands.AddMenu("Layout/screen", context.Strings.Said("designer_selection.screen"), "device-desktop"));
 
+        // Flush pending split-code edits right before Save / Save All executes
+        commands.Keys.Add(Key.S, () => { FlushSplitCodeBeforeSave(); return false; }, control: true, whileTyping: true, shift: false, first: true);
+        commands.Keys.Add(Key.S, () => { FlushSplitCodeBeforeSave(); return false; }, control: true, whileTyping: true, shift: true, first: true);
+
+        void BindDesigner(Key key, Action action, bool control = false) =>
+            commands.Bind(key, () => { if (CanUseDesignerShortcut()) action(); }, control: control);
+
         // Escape puts away the little window on top first (the settings, a page of help), then what is selected
-        commands.Bind(Key.Escape, () => { if (!window.CloseTopWindow()) Select(null); });
-        commands.Bind(Key.RightBracket, () => ReorderSelected(HexDocument.Order.Front), control: true);
-        commands.Bind(Key.LeftBracket, () => ReorderSelected(HexDocument.Order.Back), control: true);
-        commands.Bind(Key.RightBracket, () => ReorderSelected(HexDocument.Order.Forward));
-        commands.Bind(Key.LeftBracket, () => ReorderSelected(HexDocument.Order.Backward));
+        commands.Bind(Key.Escape, () => { if (!window.CloseTopWindow() && CanUseDesignerShortcut()) Select(null); });
+        BindDesigner(Key.RightBracket, () => ReorderSelected(HexDocument.Order.Front), control: true);
+        BindDesigner(Key.LeftBracket, () => ReorderSelected(HexDocument.Order.Back), control: true);
+        BindDesigner(Key.RightBracket, () => ReorderSelected(HexDocument.Order.Forward));
+        BindDesigner(Key.LeftBracket, () => ReorderSelected(HexDocument.Order.Backward));
 
         // With control the arrows move it about the tree instead of about the canvas
-        commands.Bind(Key.Up, () => MoveSelected(-1), control: true);
-        commands.Bind(Key.Down, () => MoveSelected(1), control: true);
-        commands.Bind(Key.Left, () => MoveSelectedAcross(inwards: false), control: true);
-        commands.Bind(Key.Right, () => MoveSelectedAcross(inwards: true), control: true);
+        BindDesigner(Key.Up, () => MoveSelected(-1), control: true);
+        BindDesigner(Key.Down, () => MoveSelected(1), control: true);
+        BindDesigner(Key.Left, () => MoveSelectedAcross(inwards: false), control: true);
+        BindDesigner(Key.Right, () => MoveSelectedAcross(inwards: true), control: true);
 
         // The arrows move whatever is selected a pixel at a time, for lining things up by eye
-        commands.Bind(Key.Left, () => Nudge(-1, 0));
-        commands.Bind(Key.Right, () => Nudge(1, 0));
-        commands.Bind(Key.Up, () => Nudge(0, 1));
-        commands.Bind(Key.Down, () => Nudge(0, -1));
+        BindDesigner(Key.Left, () => Nudge(-1, 0));
+        BindDesigner(Key.Right, () => Nudge(1, 0));
+        BindDesigner(Key.Up, () => Nudge(0, 1));
+        BindDesigner(Key.Down, () => Nudge(0, -1));
     }
+
+    private bool CanUseDesignerShortcut() =>
+        window.InDawnDesigner
+        && !LivePreviewMode
+        && compositor.Focus is not (TreeView or TextBox or NumberBox or CodeEditor)
+        && stage.Focus is not (TextBox or NumberBox or CodeEditor);
 
     /// <summary>The ways to move what is selected about the tree, for the Layout menu and the menu of a component.</summary>
     private void AddMoveMenu(Menu into, Func<bool> some)
@@ -507,8 +522,8 @@ internal sealed partial class HexDesigner
         into.Add(context.Strings.Said("designer_selection.align_middle"), () => Align(Edge.Middle)).IsEnabled = some;
         into.Add(context.Strings.Said("designer_selection.align_bottom"), () => Align(Edge.Bottom)).IsEnabled = some;
         into.AddSeparator();
-        into.Add(context.Strings.Said("designer_selection.distribute_horizontally"), () => Distribute(horizontally: true)).IsEnabled = () => LayoutTools && document.Selection.Count >= 3;
-        into.Add(context.Strings.Said("designer_selection.distribute_vertically"), () => Distribute(horizontally: false)).IsEnabled = () => LayoutTools && document.Selection.Count >= 3;
+        into.Add(context.Strings.Said("designer_selection.distribute_horizontally"), () => Distribute(horizontally: true)).IsEnabled = () => window.InDawnDesigner && document.Selection.Count >= 3;
+        into.Add(context.Strings.Said("designer_selection.distribute_vertically"), () => Distribute(horizontally: false)).IsEnabled = () => window.InDawnDesigner && document.Selection.Count >= 3;
     }
 
     /// <summary>F12 in the designer, the code of the layout with the caret on the let of what is selected.</summary>

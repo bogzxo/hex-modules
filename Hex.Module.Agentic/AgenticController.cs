@@ -322,6 +322,7 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
     {
         HexAgentProcess.Woken = null;
         ((IAgenticModuleService)this).StopAllRunsForRestart();
+        DisposeAgentReview();
         ReleaseChatSvgPictures(null);
         chatsKept?.Flush();
     }
@@ -353,6 +354,11 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
     void IAgenticModuleService.DrawAgentsItem() => DrawAgentsItem();
 
     HexAgentChat? IAgenticModuleService.ChatById(int id) => ChatById(id);
+    int? IAgenticModuleService.ResolveChatTag(string? tag) => ResolveChatTag(tag);
+    string? IAgenticModuleService.ScopeViolationFor(int caller, string toolName, JsonObject arguments) => ScopeViolationFor(caller, toolName, arguments);
+    IReadOnlySet<string>? IAgenticModuleService.ToolsetsForChat(int caller) => ToolsetsForChat(caller);
+    (int Id, string Name)[] IAgenticModuleService.RunningOtherChats(int? exceptCaller) =>
+        [.. agentChats.Where(chat => chat.Running && chat.Id != exceptCaller).Select(chat => (chat.Id, chat.Shown))];
     void IAgenticModuleService.OpenAgentChat(HexAgentChat chat) => OpenAgentChat(chat);
     void IAgenticModuleService.ShowDraftOf(HexAgentChat? chat) => ShowDraftOf(chat);
     void IAgenticModuleService.NewAgentChat() => NewAgentChat();
@@ -370,7 +376,8 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
         .. DawnScene.Alongside(DawnScene.Behind(AgentsTools())),
         .. AskTools(),
         .. DawnScene.Alongside(DawnScene.Behind(PlanTools())),
-        .. DawnScene.Alongside(DawnScene.Behind(AgentMailTools()))
+        .. DawnScene.Alongside(DawnScene.Behind(AgentMailTools())),
+        .. DawnScene.Behind(CheckpointTools())
     ];
 
     void IAgenticModuleService.OnMcpToolStarted(int caller, string name, JsonObject arguments) => ReviewObserve(caller, name, arguments);
@@ -403,6 +410,7 @@ internal sealed partial class AgenticController(IAgenticHost host) : IAgenticMod
         agentsStopping.Clear();
         foreach (AgentRun run in agentRuns.ToList())
             KillAgentRun(run);
+        RestoreAllSharedMcpConfigs();
     }
 
     void IAgenticModuleService.ReadDevResumeState(JsonObject resume, List<HexAgentChat> carryOn)

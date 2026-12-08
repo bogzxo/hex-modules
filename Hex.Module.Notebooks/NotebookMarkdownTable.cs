@@ -63,11 +63,16 @@ internal sealed class NotebookMarkdownTable : StackPanel, INotebookTablePanel
             }
     }
 
-    protected override void Update(float dt)
+    protected override void OnSkinChanged(Horizon.UI.Skinning.UISkin skin)
     {
-        base.Update(dt);
-        if (Module?.Compositor.Skin is not { } skin) return;
-        if (ReferenceEquals(coloredSkin, skin) && coloredRows == Cells.Count) return;
+        base.OnSkinChanged(skin);
+        ApplySkin(skin);
+    }
+
+    private void ApplySkin(Horizon.UI.Skinning.UISkin skin)
+    {
+        if (ReferenceEquals(coloredSkin, skin) && coloredRows == Cells.Count)
+            return;
 
         coloredSkin = skin;
         coloredRows = Cells.Count;

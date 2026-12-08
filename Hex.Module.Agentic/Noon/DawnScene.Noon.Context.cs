@@ -305,8 +305,8 @@ internal sealed partial class AgenticController
                     Style = "button_flat", Align = Origin.Left, Fill = UIFill.Horizontal, Tooltip = path, OnContextMenu = at => FileRowMenu(at, opened),
                     Size = new Vector2(0, 22), LabelScale = FILE_SCALE, Animated = false, OnPressed = () =>
                     {
-                        ShowFace(HexFace.Dawn);
                         Open(opened);
+                        SwitchFace(HexFace.Dawn);
                     }
                 });
             }
@@ -326,9 +326,9 @@ internal sealed partial class AgenticController
     private void FileRowMenu(Vector2 at, string path)
     {
         var menu = new Menu("agent file");
-        menu.Add(Said("noon.file_open"), () => { ShowFace(HexFace.Dawn); Open(path); }, icon: "go-to-file");
+        menu.Add(Said("noon.file_open"), () => { Open(path); SwitchFace(HexFace.Dawn); }, icon: "go-to-file");
         menu.AddSeparator();
-        menu.Add(Said("noon.file_reveal"), () => { ShowFace(HexFace.Dawn); RevealInExplorer(path); }, icon: "files");
+        menu.Add(Said("noon.file_reveal"), () => { RevealInExplorer(path); SwitchFace(HexFace.Dawn); }, icon: "files");
         menu.Add(Said(OperatingSystem.IsMacOS() ? "noon.file_reveal_system_mac" : "noon.file_reveal_system"), () => explorer.RevealInExplorer(path), icon: "link-external");
         ContextMenu.Show(chrome, at, menu);
     }

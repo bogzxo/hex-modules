@@ -28,7 +28,6 @@ internal sealed partial class LocalAiController
     private LocalAiRun? localAiRun;
 
     // The card of the run just started, to scroll to when it has a place on the screen
-    private UIComponent? localAiScrollTo;
     private bool localAiScrollPending;
 
     // The run as part of the window's redraw key
@@ -137,9 +136,12 @@ internal sealed partial class LocalAiController
 
         if (run is not null)
         {
-            // A run that has just begun brings its card into view, where its progress and Cancel are
+            // ScrollPanel.ScrollToTop defers automatically until layout assigns bounds.
             if (localAiScrollPending)
-                localAiScrollTo = card;
+            {
+                localAiScrollPending = false;
+                localAiScroll?.ScrollToTop(card);
+            }
             DrawLocalAiRun(card, run);
             return;
         }

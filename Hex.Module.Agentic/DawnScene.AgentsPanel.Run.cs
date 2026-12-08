@@ -23,9 +23,19 @@ internal sealed partial class AgenticController
         // Whether the agent has said it took in what it was started with, the messages it says it took after that being
         // the ones asked as it worked
         public bool HeardStart { get; set; }
+
+        public string? SharedMcpStartingFolder { get; set; }
+        public long SharedMcpDeadline { get; set; }
     }
 
+    private const long SHARED_MCP_STARTUP_MS = 5000;
+    private sealed record PendingSharedMcpLaunch(HexAgentChat Chat, HexExtension Extension, ObjectValue Run, string Prompt, string Program, string Found, string Folder);
+    private sealed record McpConfigSnapshot(bool AgentsDirExisted, bool ConfigExisted, byte[]? OriginalBytes);
+
     private readonly List<AgentRun> agentRuns = [];
+    private readonly List<PendingSharedMcpLaunch> waitingSharedMcpLaunches = [];
+    private readonly Dictionary<string, McpConfigSnapshot> sharedMcpSnapshots = new(PlatformPaths.Comparer);
+    private readonly HashSet<string> sharedMcpStartingFolders = new(PlatformPaths.Comparer);
 
     /// <summary>What's in the box sent to the agent of the chat on screen, a new chat made for it when there isn't one.</summary>
     private void SendToAgent()
@@ -184,6 +194,11 @@ internal sealed partial class AgenticController
         if (chat.Plan is not { Unfinished: true } plan || prompt.Length == 0)
             return prompt;
 
+        // Strip any stale leading "[Your Plan tab: ...]" banner(s) so queued/resumed messages never stack duplicates.
+        string body = StripPlanPromptBanner(prompt);
+        if (body.Length == 0)
+            return prompt;
+
         static string Row(HexPlanItem item) => $"{item.Id ?? "?"} \"{OneLine(item.Text, 80)}\"";
         var parts = new List<string>();
         if (plan.Doing is { } doing)
@@ -194,8 +209,30 @@ internal sealed partial class AgenticController
         if (blocked.Length > 0)
             parts.Add("blocked " + string.Join(", ", blocked.Select(Row)));
         return $"[Your Plan tab: {plan.Done} of {plan.Items.Count} done, {string.Join("; ", parts)}. If this message carries that work on, "
-            + "move those rows by ID with hex_plan_update as steps start, finish or block, hex_plan_read has them all.]\n\n" + prompt;
+            + "move those rows by ID with hex_plan_update as steps start, finish or block, hex_plan_read has them all.]\n\n" + body;
     }
+
+    internal static string StripPlanPromptBanner(string prompt)
+    {
+        string current = prompt;
+        while (current.StartsWith("[Your Plan tab:", StringComparison.Ordinal))
+        {
+            int end = current.IndexOf("hex_plan_read has them all.]", StringComparison.Ordinal);
+            if (end < 0)
+                break;
+            int after = end + "hex_plan_read has them all.]".Length;
+            while (after < current.Length && (current[after] == '\r' || current[after] == '\n'))
+                after++;
+            current = current[after..];
+        }
+        return current;
+    }
+
+    internal static Dictionary<string, string> AgentProcessEnvironment(HexAgentChat chat) => new(StringComparer.Ordinal)
+    {
+        [McpBridge.AGENT_CHAT_ENV] = chat.Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        [McpBridge.AGENT_SESSION_ENV] = chat.Key
+    };
 
     // The chats whose turn has begun and whose agent waits for its checkpoint before it's started
     private readonly HashSet<HexAgentChat> agentsStarting = [];
@@ -238,6 +275,22 @@ internal sealed partial class AgenticController
 
         string? folder = LinkAgentFolder(chat);
         if (folder is null) { chat.Attached = []; agentsStarting.Remove(chat); chat.Error("The private worktree is unavailable."); chat.Done(); return; }
+
+        // Local worktrees are exclusively owned by this chat: keep their .agents/mcp_config.json intact
+        // for the full lifetime of the worktree instead of restoring/deleting it 5 seconds after startup.
+        bool sharedMcp = run.Properties.GetValueOrDefault("shared_mcp_config") is BooleanValue { Value: true }
+            && string.IsNullOrWhiteSpace(chat.LocalWorktreePath);
+        if (sharedMcp)
+        {
+            if (IsSharedMcpFolderBusy(folder))
+            {
+                waitingSharedMcpLaunches.Add(new PendingSharedMcpLaunch(chat, extension, run, prompt, program, found, folder));
+                return;
+            }
+            SnapshotSharedMcpConfig(folder);
+            sharedMcpStartingFolders.Add(folder);
+        }
+
         ObjectValue chatObject = ChatObject(chat, extension);
         List<string> arguments = [];
         bool onStdin = !(run.Properties.TryGetValue("stdin", out IRuntimeValue? stdin) && stdin is BooleanValue { Value: false });
@@ -254,6 +307,11 @@ internal sealed partial class AgenticController
                     agentsStarting.Remove(chat);
                     chat.Error($"{extension.Name}, {extension.CallError}");
                     chat.Done();
+                    if (sharedMcp)
+                    {
+                        sharedMcpStartingFolders.Remove(folder);
+                        ReleaseSharedMcpFolder(folder);
+                    }
                     return;
                 }
 
@@ -268,6 +326,11 @@ internal sealed partial class AgenticController
                     agentsStarting.Remove(chat);
                     chat.Error($"{extension.Name}, {extension.CallError}");
                     chat.Done();
+                    if (sharedMcp)
+                    {
+                        sharedMcpStartingFolders.Remove(folder);
+                        ReleaseSharedMcpFolder(folder);
+                    }
                     return;
                 }
 
@@ -282,11 +345,12 @@ internal sealed partial class AgenticController
         // Starting it makes a process and writes the prompt down its stdin, which waits when the program is slow to take it
         // (a scanner looking it over first, a prompt bigger than the pipe), so it's off the editor's thread. What went wrong
         // comes back as the exception, nothing thrown on the pool
+        Dictionary<string, string> processEnv = AgentProcessEnvironment(chat);
         InBackground<(HexAgentProcess? Process, Exception? Failed)>("start agent", () =>
         {
             try
             {
-                return (Process: HexAgentProcess.Start(found, arguments, folder, input, keepInput: steers), Failed: (Exception?)null);
+                return (Process: HexAgentProcess.Start(found, arguments, folder, input, environment: processEnv, keepInput: steers), Failed: (Exception?)null);
             }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
             {
@@ -294,10 +358,15 @@ internal sealed partial class AgenticController
             }
         }, started =>
         {
+            if (sharedMcp)
+                sharedMcpStartingFolders.Remove(folder);
+
             // Stopped while it was being started, what was started goes with it
             if (!agentsStarting.Remove(chat))
             {
                 started.Process?.Dispose();
+                if (sharedMcp)
+                    ReleaseSharedMcpFolder(folder);
                 return;
             }
 
@@ -305,10 +374,16 @@ internal sealed partial class AgenticController
             {
                 chat.Error(Said("agents_panel.failed_start", ("program", program), ("why", started.Failed!.Message)));
                 chat.Done();
+                if (sharedMcp)
+                    ReleaseSharedMcpFolder(folder);
                 return;
             }
 
-            agentRuns.Add(new AgentRun(chat, started.Process, extension, run, chatObject, program, steers));
+            agentRuns.Add(new AgentRun(chat, started.Process, extension, run, chatObject, program, steers)
+            {
+                SharedMcpStartingFolder = sharedMcp ? folder : null,
+                SharedMcpDeadline = sharedMcp ? System.Environment.TickCount64 + SHARED_MCP_STARTUP_MS : 0
+            });
         }, quiet: true);
     }
 
@@ -452,6 +527,7 @@ internal sealed partial class AgenticController
         // One still waiting for its checkpoint is never started, its turn over as it is
         if (agentsStarting.Remove(chat))
         {
+            CancelPendingSharedMcpLaunches(chat);
             LinkStopAgentPreparation(chat);
             chat.Done();
         }
@@ -499,9 +575,14 @@ internal sealed partial class AgenticController
         run.Process.Dispose();
         agentRuns.Remove(run);
         agentsStopping.Remove(run.Chat);
+        string? sharedFolder = run.SharedMcpStartingFolder;
+        run.SharedMcpStartingFolder = null;
         run.Chat.Note(Said("agents_panel.stopped"));
         run.Chat.Done();
+        run.Chat.ClearPending();
         run.Chat.Stopped = true;
+        if (sharedFolder is not null)
+            ReleaseSharedMcpFolder(sharedFolder);
     }
 
     /// <summary>What a run's extension writes to stop its agent's turn, null when it says nothing (and it's killed).</summary>
@@ -545,6 +626,7 @@ internal sealed partial class AgenticController
     private void TakeAgentLines()
     {
         TickStopping();
+        TickSharedMcpLaunches();
         TickCompactAfter();
         TickResumeAfterLimits();
         TickMailResume();
@@ -569,7 +651,11 @@ internal sealed partial class AgenticController
                 run.Chat.Error(Said("agents_panel.exited", ("program", run.Program), ("code", code.ToString())));
             run.Chat.Done();
             run.Process.Dispose();
+            string? sharedFolder = run.SharedMcpStartingFolder;
+            run.SharedMcpStartingFolder = null;
             agentRuns.RemoveAt(r);
+            if (sharedFolder is not null)
+                ReleaseSharedMcpFolder(sharedFolder);
             if (!agentRuns.Any(other => other.Chat == run.Chat))
                 AfterAgentTurn(run.Chat);
         }
@@ -590,6 +676,12 @@ internal sealed partial class AgenticController
         {
             run.Chat.Note(line.TrimEnd());
             return;
+        }
+
+        if (run.SharedMcpStartingFolder is { } sharedFolder)
+        {
+            run.SharedMcpStartingFolder = null;
+            ReleaseSharedMcpFolder(sharedFolder);
         }
 
         if (!run.Extension.Invoke(heard, [run.ChatObject, parsed]))
@@ -625,5 +717,124 @@ internal sealed partial class AgenticController
         }
 
         chat.Taken();
+    }
+
+    private bool IsSharedMcpFolderBusy(string folder)
+    {
+        if (sharedMcpStartingFolders.Contains(folder))
+            return true;
+        for (int i = 0; i < agentRuns.Count; i++)
+        {
+            if (agentRuns[i].SharedMcpStartingFolder is { } active && PlatformPaths.Same(active, folder))
+                return true;
+        }
+        return false;
+    }
+
+    private void SnapshotSharedMcpConfig(string folder)
+    {
+        if (sharedMcpSnapshots.ContainsKey(folder))
+            return;
+        try
+        {
+            string agentsDir = Path.Combine(folder, ".agents");
+            string configPath = Path.Combine(agentsDir, "mcp_config.json");
+            bool dirExisted = Directory.Exists(agentsDir);
+            bool fileExisted = File.Exists(configPath);
+            byte[]? original = fileExisted ? File.ReadAllBytes(configPath) : null;
+            sharedMcpSnapshots[folder] = new McpConfigSnapshot(dirExisted, fileExisted, original);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private void TickSharedMcpLaunches()
+    {
+        if (waitingSharedMcpLaunches.Count == 0 && sharedMcpSnapshots.Count == 0)
+            return;
+        long now = System.Environment.TickCount64;
+        for (int i = 0; i < agentRuns.Count; i++)
+        {
+            AgentRun run = agentRuns[i];
+            if (run.SharedMcpStartingFolder is { } folder && now >= run.SharedMcpDeadline)
+            {
+                run.SharedMcpStartingFolder = null;
+                ReleaseSharedMcpFolder(folder);
+            }
+        }
+    }
+
+    private void CancelPendingSharedMcpLaunches(HexAgentChat chat)
+    {
+        for (int i = waitingSharedMcpLaunches.Count - 1; i >= 0; i--)
+        {
+            if (waitingSharedMcpLaunches[i].Chat != chat)
+                continue;
+            string folder = waitingSharedMcpLaunches[i].Folder;
+            waitingSharedMcpLaunches.RemoveAt(i);
+            ReleaseSharedMcpFolder(folder);
+        }
+    }
+
+    private void ReleaseSharedMcpFolder(string folder)
+    {
+        if (IsSharedMcpFolderBusy(folder))
+            return;
+
+        for (int i = 0; i < waitingSharedMcpLaunches.Count; i++)
+        {
+            PendingSharedMcpLaunch next = waitingSharedMcpLaunches[i];
+            if (!PlatformPaths.Same(next.Folder, folder))
+                continue;
+            waitingSharedMcpLaunches.RemoveAt(i);
+            if (!agentsStarting.Contains(next.Chat))
+            {
+                i--;
+                continue;
+            }
+            ContinueLaunch(next.Chat, next.Extension, next.Run, next.Prompt, next.Program, next.Found);
+            return;
+        }
+
+        if (sharedMcpSnapshots.Remove(folder, out McpConfigSnapshot? snapshot))
+            RestoreSharedMcpConfig(folder, snapshot);
+    }
+
+    private static void RestoreSharedMcpConfig(string folder, McpConfigSnapshot snapshot)
+    {
+        try
+        {
+            string agentsDir = Path.Combine(folder, ".agents");
+            string configPath = Path.Combine(agentsDir, "mcp_config.json");
+            if (snapshot.ConfigExisted && snapshot.OriginalBytes is not null)
+            {
+                Directory.CreateDirectory(agentsDir);
+                string beside = configPath + ".hex.tmp";
+                File.WriteAllBytes(beside, snapshot.OriginalBytes);
+                File.Move(beside, configPath, overwrite: true);
+            }
+            else if (!snapshot.ConfigExisted)
+            {
+                if (File.Exists(configPath))
+                    File.Delete(configPath);
+                if (!snapshot.AgentsDirExisted && Directory.Exists(agentsDir) && !Directory.EnumerateFileSystemEntries(agentsDir).Any())
+                    Directory.Delete(agentsDir);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private void RestoreAllSharedMcpConfigs()
+    {
+        waitingSharedMcpLaunches.Clear();
+        sharedMcpStartingFolders.Clear();
+        foreach (var (folder, snapshot) in sharedMcpSnapshots.ToArray())
+        {
+            sharedMcpSnapshots.Remove(folder);
+            RestoreSharedMcpConfig(folder, snapshot);
+        }
     }
 }

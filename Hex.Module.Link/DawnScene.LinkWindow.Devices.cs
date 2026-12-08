@@ -108,8 +108,16 @@ internal sealed partial class LinkController
         if (right is HexLinkRights.Predict or HexLinkRights.Ai)
             return on ? was | right : was & ~right;
         if (!on)
-            return right == HexLinkRights.View ? was & (HexLinkRights.Predict | HexLinkRights.Ai) : was & ~right;
-        return was | right | HexLinkRights.View;
+        {
+            if (right == HexLinkRights.View)
+                return was & (HexLinkRights.Predict | HexLinkRights.Ai);
+            if (right == HexLinkRights.Steer)
+                return was & ~(HexLinkRights.Steer | HexLinkRights.Manage);
+            return was & ~right;
+        }
+        return right == HexLinkRights.Manage
+            ? was | HexLinkRights.Manage | HexLinkRights.Steer | HexLinkRights.View
+            : was | right | HexLinkRights.View;
     }
 
     /// <summary>Whether what's ticked is enough to pair or to be linked for: View, or Autocomplete or Serve AI on their own.</summary>
@@ -333,12 +341,12 @@ internal sealed partial class LinkController
         {
             var chip = new Badge
             {
-                Text = Said("link.right_title_" + name), Icon = name == "steer" ? "warning" : string.Empty,
+                Text = name == "manage" ? "Manage agents" : Said("link.right_title_" + name),
+                Icon = name == "steer" ? "warning" : string.Empty,
                 Tone = name == "steer" ? UIBadgeTone.Warning : name is "edit" or "predict" ? UIBadgeTone.Info : UIBadgeTone.Neutral,
-                TextScale = 0.11f, Anchor = Origin.Left, Pivot = Origin.Left, Tooltip = Said("link.right_means_" + name)
+                TextScale = 0.11f, Anchor = Origin.Left, Pivot = Origin.Left,
+                Tooltip = name == "manage" ? "Stop, restart, rename, close, and delete agents this device did not start." : Said("link.right_means_" + name)
             };
-            if (chip.Tone == UIBadgeTone.Info && Skin is { Palette.LightField: true } skin)
-                chip.Colour = Vector4.Lerp(chip.ColourIn(skin), skin.Palette.Text, 0.55f);
             chips.Add(chip);
         }
 
@@ -347,36 +355,7 @@ internal sealed partial class LinkController
 
     private Vector4? LinkBadgeInfoColour => Skin is { Palette.LightField: true } skin ? skin.Palette.Link : null;
 
-    /// <summary>
-    /// The colour a chip of a tone is drawn in so its words read at 4.5:1 or better. The light looks put their tone
-    /// colours on tinted chips at about 4:1, mixed a half toward the text colour they pass; the dark ones already do.
-    /// </summary>
-    private Vector4? LinkBadgeColour(UIBadgeTone tone)
-    {
-        if (Skin is not { } skin)
-            return null;
-        bool light = skin.Palette.LightField;
-        Vector4? basis = tone switch
-        {
-            UIBadgeTone.Success => skin.Palette.Success,
-            UIBadgeTone.Warning => skin.Palette.Warning,
-            UIBadgeTone.Danger => skin.Palette.Error,
-            UIBadgeTone.Info => light ? skin.Palette.Link : new Vector4(0.38f, 0.62f, 1.0f, 1.0f),
-            _ => null
-        };
-        return basis is { } colour ? Vector4.Lerp(colour, skin.Palette.Text, light ? 0.5f : 0.4f) : null;
-    }
-
-    // Every chip of the window put right for the look, the ones given a colour of their own left as they are
-    private void LinkReadableChips(UIComponent from)
-    {
-        foreach (UIComponent child in from.Children)
-        {
-            if (child is Badge { Colour: null } badge)
-                badge.Colour = LinkBadgeColour(badge.Tone);
-            LinkReadableChips(child);
-        }
-    }
+    private Vector4? LinkBadgeColour(UIBadgeTone tone) => Skin is { } skin ? Badge.ReadableTone(skin, tone) : null;
 
     // TLS's version as people write it
     private static string LinkTlsSaid(System.Security.Authentication.SslProtocols tls) => tls switch

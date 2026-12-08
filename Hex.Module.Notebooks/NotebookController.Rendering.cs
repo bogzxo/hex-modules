@@ -36,32 +36,88 @@ internal sealed partial class NotebookController
     private readonly Queue<(NotebookRenderJob Job, GraphicPixels? Pixels, string? Error)> notebookRendered = [];
     private bool notebookRenderWorker;
     private readonly SemaphoreSlim notebookRenderUploaded = new(0);
-    private readonly Dictionary<(string Latex, float Width, float Zoom), JsonNode> proseMathKeys = [];
-    private readonly Dictionary<string, JsonNode> displayMathKeys = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource renderShutdown = new();
     private const int MATH_KEYS_MOST = 512;
+    private const int MERMAID_KEYS_MOST = 128;
+    private readonly BoundedLruCache<(string Latex, float Width, float Zoom), JsonNode> proseMathKeys = new(MATH_KEYS_MOST);
+    private readonly BoundedLruCache<string, JsonNode> displayMathKeys = new(MATH_KEYS_MOST, StringComparer.Ordinal);
+    private readonly BoundedLruCache<string, JsonNode> mermaidKeys = new(MERMAID_KEYS_MOST, StringComparer.Ordinal);
 
-    private JsonNode ProseMathKey(string latex, float width, float zoom)
+    private JsonNode MermaidKey(string svg) =>
+        mermaidKeys.GetOrAdd(svg, static value => JsonValue.Create(value)!);
+
+    private UIComponent? MermaidBlock(string source, string language, List<NotebookPicture> pictures)
     {
-        var id = (latex, width, zoom);
-        if (!proseMathKeys.TryGetValue(id, out JsonNode? key))
+        if (!GraphicsRender.Enabled)
+            return null;
+
+        MermaidTheme theme = MermaidTheme.FromSkin(compositor.Skin);
+        if (!NotebookMermaid.TryRenderSvg(source, theme, out MermaidSvg diagram, out _))
+            return null;
+
+        JsonNode key = MermaidKey(diagram.Svg);
+        string svg = diagram.Svg;
+        NotebookPicture? picture = RenderedPicture(key, density => GraphicsRender.Svg(svg, density), pictures, zoomed: true);
+        if (picture is null)
+            return null;
+
+        if (picture.Texture is null)
+            picture.Natural = new Vector2(diagram.Width, diagram.Height);
+        picture.Tooltip = "Mermaid diagram";
+
+        var block = new StackPanel
         {
-            if (proseMathKeys.Count >= MATH_KEYS_MOST)
-                proseMathKeys.Clear();
-            proseMathKeys[id] = key = JsonValue.Create(latex)!;
+            Direction = UIDirection.Vertical,
+            Anchor = Origin.TopLeft,
+            Pivot = Origin.TopLeft,
+            Spacing = 6.0f
+        };
+        var code = MarkdownLabel(NotebookMermaid.ToFencedBlock(source), language);
+        code.Visible = false;
+
+        block.Add(picture);
+        block.Add(code);
+
+        picture.Rendered = () =>
+        {
+            if (picture.Texture is null)
+            {
+                picture.Visible = false;
+                code.Visible = true;
+            }
+        };
+
+        void ShowMenu()
+        {
+            var menu = new Menu("mermaid");
+            menu.Add(code.Visible ? "Hide Mermaid source" : "Show Mermaid source", () =>
+            {
+                code.Visible = !code.Visible;
+                markdownFitStamp++;
+                notebookFitStamp++;
+            }, icon: "code");
+            menu.Add("Copy Mermaid source", () => UIClipboard.Copy(source), icon: "copy");
+            menu.Add("Copy diagram SVG", () => UIClipboard.Copy(svg), icon: "copy");
+            ContextMenu.ShowAt(chrome, compositor.Pointer.Position, menu);
         }
-        return key;
+
+        block.OnContextMenu = _ => ShowMenu();
+        picture.OnContextMenu = _ => ShowMenu();
+        return block;
     }
 
-    private JsonNode DisplayMathKey(string latex)
-    {
-        if (!displayMathKeys.TryGetValue(latex, out JsonNode? key))
-        {
-            if (displayMathKeys.Count >= MATH_KEYS_MOST)
-                displayMathKeys.Clear();
-            displayMathKeys[latex] = key = JsonValue.Create(latex)!;
-        }
-        return key;
-    }
+    private JsonNode ProseMathKey(string latex, float width, float zoom) =>
+        proseMathKeys.GetOrAdd((latex, width, zoom), static id => JsonValue.Create(id.Latex)!);
+
+    private JsonNode DisplayMathKey(string latex) =>
+        displayMathKeys.GetOrAdd(latex, static value => JsonValue.Create(value)!);
+
+    internal JsonNode GetDisplayMathKeyForTests(string latex) => DisplayMathKey(latex);
+    internal JsonNode GetProseMathKeyForTests(string latex, float width, float zoom) => ProseMathKey(latex, width, zoom);
+    internal JsonNode GetMermaidKeyForTests(string svg) => MermaidKey(svg);
+    internal int DisplayMathCacheCountForTests => displayMathKeys.Count;
+    internal int ProseMathCacheCountForTests => proseMathKeys.Count;
+    internal int MermaidCacheCountForTests => mermaidKeys.Count;
 
     /// <param name="render">How the picture is rendered at a density, see <see cref="PictureDensity"/>.</param>
     /// <param name="zoomed">Whether it's shown at the code's zoom (an output) or at its own size, see PictureDensity.</param>
@@ -139,9 +195,15 @@ internal sealed partial class NotebookController
 
     private void QueueNotebookRender(JsonNode data, Func<GraphicPixels> render, NotebookPicture picture, float density)
     {
+        if (unloaded || renderShutdown.IsCancellationRequested)
+            return;
+
         EnsurePicturesHook();
         lock (notebookRenders)
         {
+            if (unloaded || renderShutdown.IsCancellationRequested)
+                return;
+
             // One on its way at another density is let go of, the worker drops what it finishes for a job that's gone
             if (!notebookRenders.TryGetValue(data, out var job) || job.Density != density)
             {
@@ -152,13 +214,16 @@ internal sealed partial class NotebookController
             if (!notebookRenderWorker)
             {
                 notebookRenderWorker = true;
-                _ = Task.Run(RenderNotebookQueue);
+                CancellationToken ct = renderShutdown.Token;
+                _ = Task.Run(() => RenderNotebookQueue(ct));
             }
         }
     }
 
     private NotebookPicture? ProseMathPicture(string latex, List<NotebookPicture> pictures)
     {
+        if (!GraphicsRender.Enabled)
+            return null;
         float width = Math.Clamp(MarkdownShown ? markdownPreview.Size.X - 48 : notebookView.Size.X - CELL_GUTTER - 40, 120, 1400);
         float zoom = settings.CodeZoom;
         float firstWidth = width, firstZoom = zoom;
@@ -210,31 +275,81 @@ internal sealed partial class NotebookController
         QueueNotebookRender(key, () => GraphicsRender.MarkdownMath(latex, density, width, zoom), picture, density);
     }
 
-    // A single worker bounds peak CPU and raster memory. Closing or replacing a cell cancels queued work.
-    private async Task RenderNotebookQueue()
+    /// <summary>Cancels queued render work and wakes any worker awaiting upload so shutdown cannot deadlock.</summary>
+    internal void CancelNotebookRenders()
     {
-        while (true)
+        renderShutdown.Cancel();
+        lock (notebookRenders)
         {
-            NotebookRenderJob job;
+            notebookRenderQueue.Clear();
+            notebookRendered.Clear();
+            notebookRenders.Clear();
+        }
+    }
+
+    internal async Task<bool> WaitForRenderUploadAsync(CancellationToken ct, bool requireWindowManager = true)
+    {
+        while (!ct.IsCancellationRequested && !unloaded)
+        {
+            if (requireWindowManager && Horizon.Engine.GameEngine.Instance?.WindowManager is null)
+                return false;
+            if (await notebookRenderUploaded.WaitAsync(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false))
+                return true;
+        }
+        return false;
+    }
+
+    // A single worker bounds peak CPU and raster memory. Closing or replacing a cell cancels queued work.
+    private async Task RenderNotebookQueue(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && !unloaded)
+            {
+                NotebookRenderJob job;
+                lock (notebookRenders)
+                {
+                    if (ct.IsCancellationRequested || unloaded || !notebookRenderQueue.TryDequeue(out job!))
+                        break;
+                    if (job.Waiting.Count == 0 || !notebookRenders.TryGetValue(job.Data, out var current) || !ReferenceEquals(current, job))
+                        continue;
+                }
+                GraphicPixels? pixels = null;
+                string? error = null;
+                try { pixels = job.Render(); }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                { error = e.Message; }
+                if (ct.IsCancellationRequested || unloaded)
+                    break;
+                lock (notebookRenders)
+                    notebookRendered.Enqueue((job, pixels, error));
+                Horizon.Engine.GameEngine.Instance?.WindowManager?.RequestExclusive();
+                if (!await WaitForRenderUploadAsync(ct).ConfigureAwait(false))
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
             lock (notebookRenders)
             {
-                if (!notebookRenderQueue.TryDequeue(out job!))
+                if (ct.IsCancellationRequested || unloaded)
+                {
+                    notebookRendered.Clear();
+                    notebookRenderQueue.Clear();
+                    notebookRenders.Clear();
+                }
+                if (!ct.IsCancellationRequested && !unloaded && notebookRenderQueue.Count > 0)
+                {
+                    _ = Task.Run(() => RenderNotebookQueue(ct));
+                }
+                else
                 {
                     notebookRenderWorker = false;
-                    return;
                 }
-                if (job.Waiting.Count == 0 || !notebookRenders.TryGetValue(job.Data, out var current) || !ReferenceEquals(current, job))
-                    continue;
             }
-            GraphicPixels? pixels = null;
-            string? error = null;
-            try { pixels = job.Render(); }
-            catch (Exception e) when (e is not OutOfMemoryException)
-            { error = e.Message; }
-            lock (notebookRenders)
-                notebookRendered.Enqueue((job, pixels, error));
-            Horizon.Engine.GameEngine.Instance?.WindowManager?.RequestExclusive();
-            await notebookRenderUploaded.WaitAsync().ConfigureAwait(false);
         }
     }
 
@@ -368,5 +483,55 @@ internal sealed partial class NotebookController
         }
         foreach (var texture in pictures.Select(picture => picture.Texture).OfType<Texture>().Distinct())
             FreeOutputPicture(texture);
+    }
+}
+
+/// <summary>Bounded O(1) LRU cache preventing full-cache `.Clear()` thundering-herd re-renders.</summary>
+internal sealed class BoundedLruCache<TKey, TValue> where TKey : notnull
+{
+    private readonly int capacity;
+    private readonly Dictionary<TKey, LinkedListNode<(TKey Key, TValue Value)>> map;
+    private readonly LinkedList<(TKey Key, TValue Value)> order = [];
+    private readonly Lock gate = new();
+
+    public BoundedLruCache(int capacity, IEqualityComparer<TKey>? comparer = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
+        this.capacity = capacity;
+        map = new Dictionary<TKey, LinkedListNode<(TKey Key, TValue Value)>>(capacity, comparer);
+    }
+
+    public int Count
+    {
+        get
+        {
+            lock (gate)
+                return map.Count;
+        }
+    }
+
+    public TValue GetOrAdd(TKey key, Func<TKey, TValue> factory)
+    {
+        lock (gate)
+        {
+            if (map.TryGetValue(key, out var existing))
+            {
+                order.Remove(existing);
+                order.AddFirst(existing);
+                return existing.Value.Value;
+            }
+
+            while (map.Count >= capacity && order.Last is { } lru)
+            {
+                order.RemoveLast();
+                map.Remove(lru.Value.Key);
+            }
+
+            TValue created = factory(key);
+            var node = new LinkedListNode<(TKey Key, TValue Value)>((key, created));
+            order.AddFirst(node);
+            map[key] = node;
+            return created;
+        }
     }
 }

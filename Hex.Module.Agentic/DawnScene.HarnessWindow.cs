@@ -97,10 +97,10 @@ internal sealed partial class AgenticController
         // Each tool's part of the saving, the bar and the table
         long saving = Math.Max(1, tools.Sum(tool => Math.Max(0, tool.Plain - tool.Said)));
         HarnessHeading(column, Said("agents_panel.harness_by_tool"), Said("agents_panel.harness_by_tool_note"));
-        column.Add(new HexStackBar
+        column.Add(new Meter
         {
-            Fill = UIFill.Horizontal, Size = new Vector2(0, 10), Track = track,
-            Parts = [.. tools.Select((tool, at) => ((double)Math.Max(0, tool.Plain - tool.Said) / saving, HARNESS_HUES[at % HARNESS_HUES.Length]))]
+            Fill = UIFill.Horizontal, Size = new Vector2(0, 10), TrackColor = track,
+            Segments = [.. tools.Select((tool, at) => ((double)Math.Max(0, tool.Plain - tool.Said) / saving, HARNESS_HUES[at % HARNESS_HUES.Length]))]
         });
         column.Add(HarnessColumns(Said("agents_panel.harness_col_tool"), cached: true));
         for (int at = 0; at < tools.Count; at++)
@@ -130,7 +130,7 @@ internal sealed partial class AgenticController
         var tile = tiles.Add(new StackPanel { Spacing = 3, Size = new Vector2(104, 54) });
         tile.Add(new Label { Text = UIRichText.Literal($"{heading} · {unit}".ToUpperInvariant()), TextScale = 0.095f, Dim = true, Align = Origin.Left, Fill = UIFill.Horizontal });
         tile.Add(new Label { Text = UIRichText.Literal(value), TextScale = 0.19f, Bold = true, Align = Origin.Left, Fill = UIFill.Horizontal });
-        tile.Add(new HexShareBar { Share = (float)Math.Clamp(share, 0, 1), Colour = colour, Track = track, Fill = UIFill.Horizontal, Size = new Vector2(0, 3) });
+        tile.Add(new Meter { Value = (float)Math.Clamp(share, 0, 1), Color = colour, TrackColor = track, Fill = UIFill.Horizontal, Size = new Vector2(0, 3) });
     }
 
     // A section's heading in small capitals with a note dim at its right, as the overlay heads its parts
@@ -187,7 +187,7 @@ internal sealed partial class AgenticController
         }
 
         Number($"[color:{HexColour(colour)}]{share * 100:0}%[/color]", COL_PERCENT);
-        row.Add(new HexShareBar { Share = (float)share, Colour = colour, Track = track, Anchor = Origin.Right, Pivot = Origin.Right, Position = new Vector2(-at - 6, 0), Size = new Vector2(COL_METER - 12, 4) });
+        row.Add(new Meter { Value = (float)share, Color = colour, TrackColor = track, Anchor = Origin.Right, Pivot = Origin.Right, Position = new Vector2(-at - 6, 0), Size = new Vector2(COL_METER - 12, 4) });
         at += COL_METER;
         Number(UIRichText.Literal(HexHarnessStats.Tokens(plain)), COL_BASE, dim: true);
         Number(UIRichText.Literal(HexHarnessStats.Tokens(said)), COL_BACK);

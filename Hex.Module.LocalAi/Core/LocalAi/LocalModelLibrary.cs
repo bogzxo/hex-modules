@@ -84,11 +84,31 @@ internal sealed partial class LocalModelLibrary
     /// <summary>Whether Ollama is asked by the scans. Off for tests and for No AI.</summary>
     public bool OllamaEnabled { get; set; } = true;
 
-    public LocalModel? Find(string id) =>
-        string.IsNullOrEmpty(id) ? null : Models.FirstOrDefault(model => string.Equals(model.Id, id, StringComparison.OrdinalIgnoreCase));
+    public LocalModel? Find(string id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return null;
+        if (id.StartsWith("file:", StringComparison.OrdinalIgnoreCase) && PlatformPaths.Comparison == StringComparison.Ordinal)
+            return Models.FirstOrDefault(model => string.Equals(model.Id, id, StringComparison.Ordinal))
+                ?? Models.FirstOrDefault(model => string.Equals(model.Id, id, StringComparison.OrdinalIgnoreCase));
+        return Models.FirstOrDefault(model => string.Equals(model.Id, id, StringComparison.OrdinalIgnoreCase));
+    }
 
-    /// <summary>The id a file has: <c>file:</c> and its full path, lowercased.</summary>
-    public static string FileId(string path) => "file:" + System.IO.Path.GetFullPath(path).ToLowerInvariant();
+    /// <summary>The id a file has: <c>file:</c> and its full path (lowercased on case-insensitive file systems).</summary>
+    public static string FileId(string path) => FileIdForComparison(path, PlatformPaths.Comparison);
+
+    internal static string FileIdForComparison(string path, StringComparison comparison) =>
+        "file:" + (comparison == StringComparison.OrdinalIgnoreCase
+            ? System.IO.Path.GetFullPath(path).ToLowerInvariant()
+            : System.IO.Path.GetFullPath(path));
+
+    /// <summary>Whether two model ids name the same model, respecting case-sensitive file paths on Linux.</summary>
+    public static bool SameId(string a, string b)
+    {
+        if (a.StartsWith("file:", StringComparison.OrdinalIgnoreCase) && b.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+            return string.Equals(a, b, PlatformPaths.Comparison);
+        return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>The path a <c>file:</c> id names, null for another kind of id.</summary>
     public static string? PathOfId(string id) => id.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ? id[5..] : null;
@@ -110,7 +130,7 @@ internal sealed partial class LocalModelLibrary
     private string? askedKey;
 
     private List<string> CurrentFolders() =>
-        [.. folderSource().Where(folder => !string.IsNullOrWhiteSpace(folder)).Select(Normal).Distinct(StringComparer.OrdinalIgnoreCase)];
+        [.. folderSource().Where(folder => !string.IsNullOrWhiteSpace(folder)).Select(Normal).Distinct(PlatformPaths.Comparer)];
 
     /// <summary>Whether the folders now (the settings' models folder and extra folders) differ from the ones the last scan was asked for, so a scan is due. True before any scan.</summary>
     public bool FoldersStale() => Volatile.Read(ref askedKey) != string.Join("\u001f", CurrentFolders());
@@ -209,7 +229,7 @@ internal sealed partial class LocalModelLibrary
     /// <summary>The .gguf files under the folders, to depth 4, without projectors (mmproj-*) and the later parts of split files.</summary>
     internal static IEnumerable<string> FindFiles(IEnumerable<string> folders, CancellationToken cancel = default)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(PlatformPaths.Comparer);
         foreach (string folder in folders)
         {
             var pending = new Stack<(string Folder, int Depth)>();
@@ -375,14 +395,15 @@ internal sealed partial class LocalModelLibrary
     /// <summary>A test's answer for <see cref="VramBytes"/>, -1 to ask the card.</summary>
     internal static long VramOverride { get; set; } = -1;
 
-    /// <summary>The graphics card's memory in bytes by nvidia-smi, 0 for unknown. Asked once.</summary>
+    /// <summary>The graphics card's memory in bytes across platforms, 0 for unknown. Asked once.</summary>
     public static long VramBytes()
     {
         if (VramOverride >= 0)
             return VramOverride;
-        if (Volatile.Read(ref vramBytes) >= 0)
-            return vramBytes;
-        long found = LocalAiGpu.Usage() is { } card ? card.TotalMiB * 1024 * 1024 : 0;
+        long cached = Volatile.Read(ref vramBytes);
+        if (cached >= 0)
+            return cached;
+        long found = LlamaCppPlatform.DetectVramBytes();
         Volatile.Write(ref vramBytes, found);
         return found;
     }

@@ -27,11 +27,9 @@ internal sealed class HorizonToolsPanel : Panel
     private readonly HorizonSessionHost host;
     private readonly Func<string, string> said;
     private readonly Action wakeUi;
+    private readonly Action<string>? onOpenFile;
 
-    private readonly ToolsTabBar bar;
-    private readonly Button profilerTabBtn;
-    private readonly Button contentTabBtn;
-    private readonly Button consoleTabBtn;
+    private readonly TabStrip tabStrip;
     private readonly Button refreshContentBtn;
     private readonly TextBox consoleSearchBox;
     private readonly Button filterAllBtn;
@@ -39,10 +37,12 @@ internal sealed class HorizonToolsPanel : Panel
     private readonly Button filterErrorBtn;
     private readonly Divider consoleClearDivider;
     private readonly Button clearConsoleBtn;
+    private readonly UIComponent[] rightBarControls;
 
     private readonly ScrollPanel profilerScroll;
     private readonly StackPanel profilerBody;
     private readonly Label metricsEmptyLabel;
+    private readonly FrameTimeSparkline frameSparkline;
     private readonly Label renderLine;
     private readonly Label simLine;
     private readonly Label gpuLine;
@@ -59,7 +59,7 @@ internal sealed class HorizonToolsPanel : Panel
     private readonly Label consoleEmptyLabel;
     private readonly ConcurrentQueue<HorizonLogEntry> logQueue = new();
     private readonly List<HorizonLogEntry> consoleEntries = [];
-    private readonly List<(HorizonLogEntry Entry, Label Row)> consoleRows = [];
+    private readonly List<(HorizonLogEntry Entry, Label Row, int Count)> consoleRows = [];
     private UISkin? activeSkin;
 
     private HorizonMetricsSnapshot? pendingMetrics;
@@ -77,11 +77,13 @@ internal sealed class HorizonToolsPanel : Panel
     public HorizonToolsPanel(
         HorizonSessionHost host,
         Func<string, string> said,
-        Action wakeUi)
+        Action wakeUi,
+        Action<string>? onOpenFile = null)
     {
         this.host = host;
         this.said = said;
         this.wakeUi = wakeUi;
+        this.onOpenFile = onOpenFile;
 
         Fill = UIFill.Horizontal;
         Size = new Vector2(0.0f, 210.0f);
@@ -89,35 +91,19 @@ internal sealed class HorizonToolsPanel : Panel
         Clip = true;
         Visible = false;
 
-        bar = Add(new ToolsTabBar { Size = new Vector2(0.0f, 26.0f) });
-
-        profilerTabBtn = bar.Add(new Button(said("horizon.profiler_tab"))
+        tabStrip = Add(new TabStrip
         {
-            Style = "button_flat",
-            Animated = false,
-            Size = new Vector2(78.0f, 24.0f),
-            OnPressed = () => SelectTab(ToolsTab.Profiler)
+            Closable = false,
+            ShowAccentBar = false,
+            TextScale = 0.125f,
+            Size = new Vector2(220.0f, 26.0f),
+            OnSelected = i => SelectTab((ToolsTab)Math.Clamp(i, 0, 2))
         });
+        tabStrip.Tabs.Add(new StripTab { Title = said("horizon.profiler_tab") });
+        tabStrip.Tabs.Add(new StripTab { Title = said("horizon.content_tab") });
+        tabStrip.Tabs.Add(new StripTab { Title = said("horizon.console_tab") });
 
-        contentTabBtn = bar.Add(new Button(said("horizon.content_tab"))
-        {
-            Style = "button_flat",
-            Animated = false,
-            Size = new Vector2(78.0f, 24.0f),
-            OnPressed = () => SelectTab(ToolsTab.Content)
-        });
-
-        consoleTabBtn = bar.Add(new Button(said("horizon.console_tab"))
-        {
-            Style = "button_flat",
-            Animated = false,
-            Size = new Vector2(78.0f, 24.0f),
-            OnPressed = () => SelectTab(ToolsTab.Console)
-        });
-
-        // Tab buttons sit left, filter/clear/refresh actions sit right via ToolsTabBar.Arrange.
-
-        refreshContentBtn = bar.Add(new Button
+        refreshContentBtn = Add(new Button
         {
             Icon = "refresh",
             Style = "button_flat",
@@ -129,7 +115,7 @@ internal sealed class HorizonToolsPanel : Panel
             OnPressed = () => pollTimer = 0.0f
         });
 
-        filterAllBtn = bar.Add(new Button(said("horizon.filter_all"))
+        filterAllBtn = Add(new Button(said("horizon.filter_all"))
         {
             Style = "button_flat",
             Tone = UITone.Accent,
@@ -139,7 +125,7 @@ internal sealed class HorizonToolsPanel : Panel
             OnPressed = () => SetConsoleFilter(ConsoleFilter.All)
         });
 
-        filterWarnBtn = bar.Add(new Button("Warn+")
+        filterWarnBtn = Add(new Button("Warn+")
         {
             Style = "button_flat",
             Tone = UITone.Warning,
@@ -150,7 +136,7 @@ internal sealed class HorizonToolsPanel : Panel
             OnPressed = () => SetConsoleFilter(ConsoleFilter.Warn)
         });
 
-        filterErrorBtn = bar.Add(new Button(said("horizon.filter_error"))
+        filterErrorBtn = Add(new Button(said("horizon.filter_error"))
         {
             Style = "button_flat",
             Tone = UITone.Danger,
@@ -161,13 +147,13 @@ internal sealed class HorizonToolsPanel : Panel
             OnPressed = () => SetConsoleFilter(ConsoleFilter.Error)
         });
 
-        consoleClearDivider = bar.Add(new Divider
+        consoleClearDivider = Add(new Divider
         {
             Size = new Vector2(1.0f, 16.0f),
             Visible = false
         });
 
-        clearConsoleBtn = bar.Add(new Button(said("horizon.clear"))
+        clearConsoleBtn = Add(new Button(said("horizon.clear"))
         {
             Icon = "trash",
             Style = "button_flat",
@@ -179,7 +165,7 @@ internal sealed class HorizonToolsPanel : Panel
             OnPressed = ClearConsole
         });
 
-        consoleSearchBox = bar.Add(new TextBox
+        consoleSearchBox = Add(new TextBox
         {
             Placeholder = "Search console…",
             Size = new Vector2(150.0f, 24.0f),
@@ -190,6 +176,7 @@ internal sealed class HorizonToolsPanel : Panel
                 RebuildConsole();
             }
         });
+        rightBarControls = [clearConsoleBtn, consoleClearDivider, filterErrorBtn, filterWarnBtn, filterAllBtn, consoleSearchBox, refreshContentBtn];
 
         // 1. Profiler Page
         profilerScroll = Add(new ScrollPanel { Fill = UIFill.Both });
@@ -208,6 +195,12 @@ internal sealed class HorizonToolsPanel : Panel
             InkRole = UIInkRole.Muted,
             Text = said("horizon.no_metrics"),
             Size = new Vector2(0.0f, 20.0f)
+        });
+        frameSparkline = profilerBody.Add(new FrameTimeSparkline
+        {
+            Fill = UIFill.Horizontal,
+            Visible = false,
+            Size = new Vector2(0.0f, 44.0f)
         });
         renderLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Primary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
         simLine = profilerBody.Add(new Label { Fill = UIFill.Horizontal, Align = Origin.Left, TextScale = 0.125f, InkRole = UIInkRole.Primary, Visible = false, Size = new Vector2(0.0f, 18.0f) });
@@ -260,9 +253,6 @@ internal sealed class HorizonToolsPanel : Panel
             Size = new Vector2(0.0f, 20.0f)
         });
 
-        bar.Configure(
-            [profilerTabBtn, contentTabBtn, consoleTabBtn],
-            [clearConsoleBtn, consoleClearDivider, filterErrorBtn, filterWarnBtn, filterAllBtn, consoleSearchBox, refreshContentBtn]);
         foreach (HorizonLogEntry existing in host.SnapshotLogs())
         {
             consoleEntries.Add(existing);
@@ -277,23 +267,37 @@ internal sealed class HorizonToolsPanel : Panel
 
     protected override void Arrange(UIRect content)
     {
-        const float gap = 2.0f;
+        const float gap = 4.0f;
         float top = content.Max.Y;
 
         float barH = MathF.Min(26.0f, MathF.Max(0.0f, top - content.Min.Y));
-        bar.ArrangeTree(new UIRect(new Vector2(content.Min.X, top - barH), new Vector2(content.Max.X, top)));
-        top = MathF.Max(content.Min.Y, top - barH - gap);
+        var barRect = new UIRect(new Vector2(content.Min.X, top - barH), new Vector2(content.Max.X, top));
+
+        float rightCursor = barRect.Max.X;
+        for (int i = 0; i < rightBarControls.Length; i++)
+        {
+            UIComponent btn = rightBarControls[i];
+            if (!btn.Visible)
+            {
+                btn.ArrangeTree(default);
+                continue;
+            }
+            float w = btn.DesiredSize.X > 0.0f ? btn.DesiredSize.X : btn.Size.X;
+            float h = btn.DesiredSize.Y > 0.0f ? MathF.Min(btn.DesiredSize.Y, barRect.Height) : barRect.Height;
+            float clampedW = MathF.Min(w, MathF.Max(0.0f, rightCursor - barRect.Min.X - 80.0f));
+            rightCursor -= clampedW;
+            btn.ArrangeTree(UIRect.FromCenter(new Vector2(rightCursor + clampedW * 0.5f, barRect.Center.Y), new Vector2(clampedW, h)));
+            rightCursor -= gap;
+        }
+
+        float tabsMaxX = MathF.Max(barRect.Min.X, rightCursor);
+        tabStrip.ArrangeTree(new UIRect(barRect.Min, new Vector2(tabsMaxX, barRect.Max.Y)));
+        top = MathF.Max(content.Min.Y, top - barH - 2.0f);
 
         var bodyRect = new UIRect(content.Min, new Vector2(content.Max.X, top));
         profilerScroll.ArrangeTree(bodyRect);
         contentScroll.ArrangeTree(bodyRect);
         consoleScroll.ArrangeTree(bodyRect);
-    }
-
-    protected override void Paint(UIDrawList list)
-    {
-        list.Rect(Bounds, HorizonViewportView.PanelFillColor(list.Skin));
-        list.Rect(new UIRect(new Vector2(Bounds.Min.X, Bounds.Max.Y - 1.0f), Bounds.Max), HorizonViewportView.DividerLineColor(list.Skin));
     }
 
     public void UpdatePanel(float dt)
@@ -362,6 +366,8 @@ internal sealed class HorizonToolsPanel : Panel
     {
         pendingMetrics = null;
         pendingContent = null;
+        frameSparkline.Clear();
+        frameSparkline.Visible = false;
         metricsEmptyLabel.Visible = true;
         renderLine.Visible = simLine.Visible = gpuLine.Visible = memoryLine.Visible = countsLine.Visible = scopesList.Visible = false;
         ClearChildren(contentBody);
@@ -378,9 +384,7 @@ internal sealed class HorizonToolsPanel : Panel
     private void SelectTab(ToolsTab tab)
     {
         activeTab = tab;
-        profilerTabBtn.Selected = tab == ToolsTab.Profiler;
-        contentTabBtn.Selected = tab == ToolsTab.Content;
-        consoleTabBtn.Selected = tab == ToolsTab.Console;
+        tabStrip.Selected = (int)tab;
 
         profilerScroll.Visible = tab == ToolsTab.Profiler;
         contentScroll.Visible = tab == ToolsTab.Content;
@@ -464,6 +468,9 @@ internal sealed class HorizonToolsPanel : Panel
     private void ApplyMetrics(HorizonMetricsSnapshot m)
     {
         metricsEmptyLabel.Visible = false;
+        frameSparkline.Visible = true;
+        float frameMs = m.RenderFps > 0.1 ? (float)(1000.0 / m.RenderFps) : (float)Math.Max(m.RenderCpuMs, m.GpuFrameMs);
+        frameSparkline.PushSample(frameMs, (float)m.GpuFrameMs);
         renderLine.Visible = simLine.Visible = gpuLine.Visible = memoryLine.Visible = countsLine.Visible = true;
 
         renderLine.Text = $"Render {m.RenderFps:F1} FPS ({m.RenderCpuMs:F2} ms CPU)";
@@ -488,18 +495,19 @@ internal sealed class HorizonToolsPanel : Panel
                 Size = new Vector2(0.0f, 18.0f)
             });
 
+            double maxScopeMs = Math.Max(0.1, m.GpuFrameMs);
+            for (int i = 0; i < m.GpuScopes.Count; i++)
+                maxScopeMs = Math.Max(maxScopeMs, m.GpuScopes[i].Ms);
+
             for (int i = 0; i < m.GpuScopes.Count; i++)
             {
                 HorizonGpuScopeMetric scope = m.GpuScopes[i];
                 string indent = new(' ', Math.Clamp(scope.Depth, 0, 8) * 2);
-                scopesList.Add(new Label
+                float ratio = (float)Math.Clamp(scope.Ms / maxScopeMs, 0.0, 1.0);
+                scopesList.Add(new GpuScopeBar($"{indent}{scope.Name}: {scope.Ms:F3} ms", ratio)
                 {
                     Fill = UIFill.Horizontal,
-                    Align = Origin.Left,
-                    TextScale = 0.115f,
-                    InkRole = UIInkRole.Secondary,
-                    Text = $"{indent}{scope.Name}: {scope.Ms:F3} ms",
-                    Size = new Vector2(0.0f, 16.0f)
+                    Size = new Vector2(0.0f, 18.0f)
                 });
             }
         }
@@ -596,7 +604,7 @@ internal sealed class HorizonToolsPanel : Panel
     {
         activeSkin = skin;
         for (int i = 0; i < consoleRows.Count; i++)
-            ApplyConsoleRowStyle(consoleRows[i].Entry, consoleRows[i].Row, skin);
+            ApplyConsoleRowStyle(consoleRows[i].Entry, consoleRows[i].Row, skin, consoleRows[i].Count);
         wakeUi();
     }
 
@@ -605,12 +613,27 @@ internal sealed class HorizonToolsPanel : Panel
         bool addedAny = false;
         for (int i = 0; i < entries.Count; i++)
         {
-            if (TryBuildConsoleLabel(entries[i]) is { } row)
+            HorizonLogEntry entry = entries[i];
+            if (consoleRows.Count > 0)
+            {
+                var last = consoleRows[^1];
+                if (string.Equals(last.Entry.Level, entry.Level, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(last.Entry.Message, entry.Message, StringComparison.Ordinal))
+                {
+                    int nextCount = last.Count + 1;
+                    consoleRows[^1] = (entry, last.Row, nextCount);
+                    ApplyConsoleRowStyle(entry, last.Row, activeSkin ?? Module?.Compositor.Skin, nextCount);
+                    addedAny = true;
+                    continue;
+                }
+            }
+
+            if (TryBuildConsoleLabel(entry, count: 1) is { } row)
             {
                 if (consoleEmptyLabel.Parent is not null)
                     consoleBody.Remove(consoleEmptyLabel);
                 consoleBody.Add(row);
-                consoleRows.Add((entries[i], row));
+                consoleRows.Add((entry, row, 1));
                 addedAny = true;
             }
         }
@@ -625,10 +648,24 @@ internal sealed class HorizonToolsPanel : Panel
         int shown = 0;
         for (int i = 0; i < consoleEntries.Count; i++)
         {
-            if (TryBuildConsoleLabel(consoleEntries[i]) is { } row)
+            HorizonLogEntry entry = consoleEntries[i];
+            if (consoleRows.Count > 0)
+            {
+                var last = consoleRows[^1];
+                if (string.Equals(last.Entry.Level, entry.Level, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(last.Entry.Message, entry.Message, StringComparison.Ordinal))
+                {
+                    int nextCount = last.Count + 1;
+                    consoleRows[^1] = (entry, last.Row, nextCount);
+                    ApplyConsoleRowStyle(entry, last.Row, activeSkin ?? Module?.Compositor.Skin, nextCount);
+                    continue;
+                }
+            }
+
+            if (TryBuildConsoleLabel(entry, count: 1) is { } row)
             {
                 consoleBody.Add(row);
-                consoleRows.Add((consoleEntries[i], row));
+                consoleRows.Add((entry, row, 1));
                 shown++;
             }
         }
@@ -641,7 +678,7 @@ internal sealed class HorizonToolsPanel : Panel
         }
     }
 
-    private Label? TryBuildConsoleLabel(HorizonLogEntry entry)
+    private Label? TryBuildConsoleLabel(HorizonLogEntry entry, int count = 1)
     {
         bool isSep = entry.Level.Equals("separator", StringComparison.OrdinalIgnoreCase);
         bool isErr = entry.Level.Equals("error", StringComparison.OrdinalIgnoreCase);
@@ -661,18 +698,50 @@ internal sealed class HorizonToolsPanel : Panel
             return null;
         }
 
-        var row = new Label
-        {
-            Fill = UIFill.Horizontal,
-            Align = Origin.Left,
-            TextScale = 0.12f,
-            Size = new Vector2(0.0f, 17.0f)
-        };
-        ApplyConsoleRowStyle(entry, row, activeSkin ?? Module?.Compositor.Skin);
+        string? fileTarget = TryExtractFileReference(entry.Message);
+        Label row = fileTarget is not null && onOpenFile is not null
+            ? new ClickableLogLabel(() => onOpenFile(fileTarget))
+            {
+                Fill = UIFill.Horizontal,
+                Align = Origin.Left,
+                TextScale = 0.12f,
+                Tooltip = $"Click to open {Path.GetFileName(fileTarget)}",
+                Size = new Vector2(0.0f, 17.0f)
+            }
+            : new Label
+            {
+                Fill = UIFill.Horizontal,
+                Align = Origin.Left,
+                TextScale = 0.12f,
+                Size = new Vector2(0.0f, 17.0f)
+            };
+        ApplyConsoleRowStyle(entry, row, activeSkin ?? Module?.Compositor.Skin, count);
         return row;
     }
 
-    private void ApplyConsoleRowStyle(HorizonLogEntry entry, Label label, UISkin? skin)
+    internal static string? TryExtractFileReference(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return null;
+        // Match C:\...\File.cs:line or /.../File.cs(line,col)
+        var m = System.Text.RegularExpressions.Regex.Match(
+            message,
+            @"(?<path>(?:[A-Za-z]:\\|/)[^\s:*?""<>|()]+?\.(?:cs|hor|slang|json))(?::\d+|\(\d+,\d+\))?");
+        if (m.Success)
+        {
+            string candidate = m.Groups["path"].Value;
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return null;
+    }
+
+    private sealed class ClickableLogLabel(Action onClick) : Label
+    {
+        protected override bool HitTestVisible => true;
+        protected override void OnPointerDown(Vector2 point) => onClick();
+    }
+
+    private void ApplyConsoleRowStyle(HorizonLogEntry entry, Label label, UISkin? skin, int count = 1)
     {
         bool isSep = entry.Level.Equals("separator", StringComparison.OrdinalIgnoreCase);
         bool isErr = entry.Level.Equals("error", StringComparison.OrdinalIgnoreCase);
@@ -680,6 +749,7 @@ internal sealed class HorizonToolsPanel : Panel
             || entry.Level.Equals("warning", StringComparison.OrdinalIgnoreCase);
 
         string stamp = entry.Timestamp.ToString("HH:mm:ss");
+        string countSuffix = count > 1 ? $" [x{count}]" : string.Empty;
         label.Color = null;
         label.Dim = false;
 
@@ -702,17 +772,16 @@ internal sealed class HorizonToolsPanel : Panel
                 ? skin.Tokens.ResolveInk(UIInkRole.Muted)
                 : new Vector4(0.70f, 0.73f, 0.78f, 1.0f);
             label.InkRole = UIInkRole.Default;
-            label.Text = $"[color:{HexColour(stampColor)}][{stamp}][/color] [color:{HexColour(badgeColor)}][{entry.Level}][/color] [color:{HexColour(textColor)}]{UIRichText.Literal(entry.Message)}[/color]";
+            label.Text = $"[color:{HexColour(stampColor)}][{stamp}][/color] [color:{HexColour(badgeColor)}][{entry.Level}]{UIRichText.Literal(countSuffix)}[/color] [color:{HexColour(textColor)}]{UIRichText.Literal(entry.Message)}[/color]";
         }
         else
         {
             label.InkRole = UIInkRole.Primary;
-            label.Text = $"[{stamp}] [{entry.Level}] {entry.Message}";
+            label.Text = $"[{stamp}] [{entry.Level}]{countSuffix} {entry.Message}";
         }
     }
 
-    private static string HexColour(Vector4 c) =>
-        $"#{(int)(Math.Clamp(c.X, 0.0f, 1.0f) * 255.0f):x2}{(int)(Math.Clamp(c.Y, 0.0f, 1.0f) * 255.0f):x2}{(int)(Math.Clamp(c.Z, 0.0f, 1.0f) * 255.0f):x2}";
+    private static string HexColour(Vector4 c) => UIPalette.ToHex(c);
 
     public void Unhook() => host.LogAdded -= OnHostLogAdded;
 
@@ -722,54 +791,95 @@ internal sealed class HorizonToolsPanel : Panel
             container.Remove(container.Children[^1]);
     }
 
-    private sealed class ToolsTabBar : Panel
+    private sealed class FrameTimeSparkline : UIComponent
     {
-        private UIComponent[] leftButtons = [];
-        private UIComponent[] rightButtons = [];
+        private const int CAPACITY = 120;
+        private readonly float[] samples = new float[CAPACITY];
+        private int count;
+        private int cursor;
 
-        public void Configure(UIComponent[] left, UIComponent[] right)
+        public void Clear()
         {
-            leftButtons = left;
-            rightButtons = right;
+            Array.Clear(samples);
+            count = 0;
+            cursor = 0;
         }
 
-        protected override Vector2 Measure(UISkin skin) => new(300.0f, 26.0f);
-
-        protected override void Arrange(UIRect content)
+        public void PushSample(float frameMs, float gpuMs)
         {
-            const float gap = 4.0f;
-            float leftCursor = content.Min.X;
-            float rightCursor = content.Max.X;
+            float ms = MathF.Max(0.1f, frameMs > 0.0f ? frameMs : gpuMs);
+            samples[cursor] = ms;
+            cursor = (cursor + 1) % CAPACITY;
+            if (count < CAPACITY) count++;
+        }
 
-            for (int i = 0; i < leftButtons.Length; i++)
-            {
-                UIComponent btn = leftButtons[i];
-                if (!btn.Visible)
-                {
-                    btn.ArrangeTree(default);
-                    continue;
-                }
-                float w = btn.DesiredSize.X > 0.0f ? btn.DesiredSize.X : btn.Size.X;
-                float h = btn.DesiredSize.Y > 0.0f ? MathF.Min(btn.DesiredSize.Y, content.Height) : content.Height;
-                btn.ArrangeTree(UIRect.FromCenter(new Vector2(leftCursor + w * 0.5f, content.Center.Y), new Vector2(w, h)));
-                leftCursor += w + gap;
-            }
+        protected override Vector2 Measure(UISkin skin) => new(200.0f, 44.0f);
 
-            for (int i = 0; i < rightButtons.Length; i++)
+        protected override void Paint(UIDrawList list)
+        {
+            UISkin skin = list.Skin;
+            UIRect r = Bounds;
+            if (r.Width <= 4.0f || r.Height <= 4.0f) return;
+
+            var bg = skin.Tokens.ResolveSurface(UISurfaceRole.Field);
+            list.RoundRect(r, 4.0f, bg.Fill);
+            list.RoundOutline(r, 4.0f, 1.0f, bg.Border);
+
+            const float maxMs = 40.0f;
+            float y16 = r.Min.Y + Math.Clamp(16.67f / maxMs, 0.0f, 1.0f) * (r.Height - 4.0f) + 2.0f;
+            float y33 = r.Min.Y + Math.Clamp(33.33f / maxMs, 0.0f, 1.0f) * (r.Height - 4.0f) + 2.0f;
+            Vector4 lineCol = skin.Tokens.ResolveInk(UIInkRole.Muted) with { W = 0.25f };
+            list.Rect(new UIRect(new Vector2(r.Min.X + 2.0f, y16), new Vector2(r.Max.X - 2.0f, y16 + 1.0f)), lineCol);
+            list.Rect(new UIRect(new Vector2(r.Min.X + 2.0f, y33), new Vector2(r.Max.X - 2.0f, y33 + 1.0f)), lineCol);
+
+            if (count == 0) return;
+
+            float innerW = r.Width - 4.0f;
+            float innerH = r.Height - 4.0f;
+            float barW = MathF.Max(1.5f, innerW / CAPACITY);
+            int start = (cursor - count + CAPACITY) % CAPACITY;
+
+            Vector4 okCol = skin.Tokens.ResolveInk(UIInkRole.Success);
+            Vector4 warnCol = skin.Tokens.ResolveInk(UIInkRole.Warning);
+            Vector4 badCol = skin.Tokens.ResolveInk(UIInkRole.Danger);
+
+            for (int i = 0; i < count; i++)
             {
-                UIComponent btn = rightButtons[i];
-                if (!btn.Visible)
-                {
-                    btn.ArrangeTree(default);
-                    continue;
-                }
-                float w = btn.DesiredSize.X > 0.0f ? btn.DesiredSize.X : btn.Size.X;
-                float h = btn.DesiredSize.Y > 0.0f ? MathF.Min(btn.DesiredSize.Y, content.Height) : content.Height;
-                float clampedW = MathF.Min(w, MathF.Max(0.0f, rightCursor - leftCursor));
-                rightCursor -= clampedW;
-                btn.ArrangeTree(UIRect.FromCenter(new Vector2(rightCursor + clampedW * 0.5f, content.Center.Y), new Vector2(clampedW, h)));
-                rightCursor -= gap;
+                float ms = samples[(start + i) % CAPACITY];
+                float h = Math.Clamp(ms / maxMs, 0.04f, 1.0f) * innerH;
+                float x = r.Min.X + 2.0f + (CAPACITY - count + i) * barW;
+                Vector4 col = ms <= 18.0f ? okCol : ms <= 34.0f ? warnCol : badCol;
+                list.Rect(new UIRect(new Vector2(x, r.Min.Y + 2.0f), new Vector2(MathF.Min(r.Max.X - 2.0f, x + MathF.Max(1.0f, barW - 0.5f)), r.Min.Y + 2.0f + h)), col);
             }
+        }
+    }
+
+    private sealed class GpuScopeBar : UIComponent
+    {
+        private readonly string text;
+        private readonly float ratio;
+
+        public GpuScopeBar(string text, float ratio)
+        {
+            this.text = text;
+            this.ratio = Math.Clamp(ratio, 0.0f, 1.0f);
+        }
+
+        protected override Vector2 Measure(UISkin skin) => new(160.0f, 18.0f);
+
+        protected override void Paint(UIDrawList list)
+        {
+            UISkin skin = list.Skin;
+            UIRect r = Bounds;
+            if (r.Width <= 4.0f || r.Height <= 4.0f) return;
+
+            var accent = skin.Tokens.ResolveTone(UITone.Info, tinted: true);
+            float fillW = r.Width * ratio;
+            if (fillW > 1.0f)
+                list.RoundRect(new UIRect(r.Min, new Vector2(r.Min.X + fillW, r.Max.Y)), 2.0f, accent.Fill with { W = 0.35f });
+
+            Vector4 ink = skin.Tokens.ResolveInk(UIInkRole.Secondary);
+            list.Text(text, new Vector2(r.Min.X + 4.0f, r.Center.Y - 6.0f), 0.115f, ink);
         }
     }
 }

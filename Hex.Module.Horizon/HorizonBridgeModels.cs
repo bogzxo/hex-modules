@@ -202,11 +202,53 @@ public sealed record HorizonGizmoStateResult(
     double ScaleY,
     double ScaleZ,
     double UnitsPerPixelX = 1.0,
-    double UnitsPerPixelY = 1.0);
+    double UnitsPerPixelY = 1.0,
+    double Pitch = 0.0,
+    double Roll = 0.0,
+    double AxisXX = 1.0,
+    double AxisXY = 0.0,
+    double AxisYX = 0.0,
+    double AxisYY = -1.0,
+    double AxisZX = -0.70710678,
+    double AxisZY = 0.70710678,
+    long TransformId = 0,
+    double ParentRotX = 0.0,
+    double ParentRotY = 0.0,
+    double ParentRotZ = 0.0,
+    double ParentRotW = 1.0);
 
 /// <summary>Result of applying a gizmo transform mutation (<c>gizmo_applied</c>).</summary>
 public sealed record HorizonGizmoAppliedResult(
     bool Ok,
+    string? Error);
+
+/// <summary>Registered NativeAOT-safe component type returned by <c>list_component_types</c>.</summary>
+public sealed record HorizonComponentTypeItem(
+    string FullName,
+    string ShortName,
+    string Category);
+
+/// <summary>Result of saving an entity subtree to a <c>.prefab.hor</c> asset.</summary>
+public sealed record HorizonPrefabSavedResult(
+    bool Ok,
+    string Path,
+    string? Error);
+
+/// <summary>Result of loading a <c>.scene.hor</c> file onto the active scene.</summary>
+public sealed record HorizonSceneLoadedResult(
+    bool Ok,
+    string Path,
+    string SceneName,
+    int EntityCount,
+    string? Error);
+
+/// <summary>Result of controlling the detached 2D Scene View editor camera (<c>set_editor_camera</c>).</summary>
+public sealed record HorizonEditorCameraResult(
+    bool Ok,
+    bool Enabled,
+    double X,
+    double Y,
+    double Zoom,
     string? Error);
 
 /// <summary>Result of saving a live scene to <c>.scene.hor</c> (<c>scene_saved</c>).</summary>
@@ -527,6 +569,19 @@ internal static class HorizonBridgeJsonParsers
             HorizonBridgeProtocol.TryGetDouble(obj, "scaleY") ?? 1.0,
             HorizonBridgeProtocol.TryGetDouble(obj, "scaleZ") ?? 1.0,
             double.IsFinite(uppX) && Math.Abs(uppX) > 1e-9 ? uppX : 1.0,
-            double.IsFinite(uppY) && Math.Abs(uppY) > 1e-9 ? uppY : 1.0);
+            double.IsFinite(uppY) && Math.Abs(uppY) > 1e-9 ? uppY : 1.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "pitch") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "roll") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "axisXX") ?? 1.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "axisXY") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "axisYX") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "axisYY") ?? -1.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "axisZX") ?? -0.70710678,
+            HorizonBridgeProtocol.TryGetDouble(obj, "axisZY") ?? 0.70710678,
+            HorizonBridgeProtocol.TryGetInt64(obj, "transformId") ?? 0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "parentRotX") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "parentRotY") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "parentRotZ") ?? 0.0,
+            HorizonBridgeProtocol.TryGetDouble(obj, "parentRotW") ?? 1.0);
     }
 }

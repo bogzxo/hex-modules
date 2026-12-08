@@ -49,7 +49,7 @@ internal sealed partial class AgenticController
                 test.Check($"noon looks: {named}, the stage tabs are sized to their content, in the strip, and only the picked one is marked", () =>
                     noonTabPanels.All(tab => tab.Size.X >= TAB_MIN && tab.Bounds.Max.X <= noonCenter.Bounds.Max.X + 0.5f)
                     && noonTabPanels.Select(tab => tab.Size.X).Distinct().Count() > 1
-                    && noonTabLines.Count(line => line.Visible) == 1 && noonTabLines[(int)noonStage].Visible
+                    && noonTabButtons.Count(button => button.Selected) == 1 && noonTabButtons[(int)noonStage].Selected
                     && noonTabKeys.All(key => key.Visible == noonTabKeys[0].Visible));
                 // A strip too narrow for the keys drops them and the tabs still fit, then it comes back at the room it had
                 test.Check($"noon looks: {named}, a narrow strip drops the tabs' keys, the tabs still fit and they come back with the room", () =>

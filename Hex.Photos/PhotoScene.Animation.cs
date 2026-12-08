@@ -16,6 +16,9 @@ internal sealed partial class PhotoScene
     private int[] animationDelays = [];
     private int animationFrame;
     private double animationElapsed;
+    private int animationLoopCount;
+    private int animationLoopsDone;
+    private bool animationFinished;
 
     // Pictures whose frames were asked for already (played, too heavy, or not animated after all), never asked again
     private readonly HashSet<string> framesTried = new(PhotoFolder.PathComparer);
@@ -59,6 +62,9 @@ internal sealed partial class PhotoScene
             animationDelays = made.Delays;
             animationFrame = 0;
             animationElapsed = 0;
+            animationLoopCount = made.LoopCount;
+            animationLoopsDone = 0;
+            animationFinished = false;
             if (textures.TryGet(Key(current, PhotoQuality.Full), out PhotoTexture? still) && animationFrames[0].Width > 0)
                 view.PictureScale = still.Facts.Width / (float)animationFrames[0].Width;
             view.Picture = animationFrames[0];
@@ -74,7 +80,7 @@ internal sealed partial class PhotoScene
             StopAnimation();
             return;
         }
-        if (!Animating || Asleep || FallingAsleep || view.Dragging)
+        if (!Animating || animationFinished || Asleep || FallingAsleep || view.Dragging)
             return;
 
         animationElapsed += dt * 1000.0;
@@ -84,7 +90,18 @@ internal sealed partial class PhotoScene
             animationElapsed -= delay;
             if (animationElapsed > delay)
                 animationElapsed = 0;
-            animationFrame = (animationFrame + 1) % animationFrames.Length;
+            int nextFrame = animationFrame + 1;
+            if (nextFrame >= animationFrames.Length)
+            {
+                animationLoopsDone++;
+                if (animationLoopCount > 0 && animationLoopsDone >= animationLoopCount)
+                {
+                    animationFinished = true;
+                    return;
+                }
+                nextFrame = 0;
+            }
+            animationFrame = nextFrame;
             view.Picture = animationFrames[animationFrame];
             Engine.WindowManager.NoteChange();
         }
@@ -113,5 +130,8 @@ internal sealed partial class PhotoScene
         animationFrames = [];
         animationDelays = [];
         animatedPath = null;
+        animationLoopCount = 0;
+        animationLoopsDone = 0;
+        animationFinished = false;
     }
 }

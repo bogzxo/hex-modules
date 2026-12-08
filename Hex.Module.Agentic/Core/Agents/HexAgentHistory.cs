@@ -90,6 +90,24 @@ internal sealed class HexAgentHistory(string folder)
         }
     }
 
+    /// <summary>Copies a chat's spilled history file to a new key (e.g. when forking). Returns true if copied.</summary>
+    public bool Copy(string fromKey, string toKey)
+    {
+        try
+        {
+            string from = FileOf(fromKey);
+            if (!File.Exists(from))
+                return false;
+            Directory.CreateDirectory(Folder);
+            File.Copy(from, FileOf(toKey), overwrite: true);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>A chat's file gone with the chat.</summary>
     public void Delete(string key)
     {

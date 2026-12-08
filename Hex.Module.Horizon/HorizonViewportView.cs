@@ -25,7 +25,8 @@ internal enum HorizonGizmoMode
     Off,
     Move,
     Rotate,
-    Scale
+    Scale,
+    Rect
 }
 
 internal enum HorizonGizmoHandle
@@ -34,9 +35,22 @@ internal enum HorizonGizmoHandle
     Center,
     AxisX,
     AxisY,
+    AxisZ,
     RotateRing,
+    RotatePitch,
+    RotateRoll,
     ScaleX,
-    ScaleY
+    ScaleY,
+    ScaleZ,
+    ScaleUniform,
+    RectNW,
+    RectNE,
+    RectSW,
+    RectSE,
+    RectN,
+    RectS,
+    RectE,
+    RectW
 }
 
 /// <summary>
@@ -57,11 +71,13 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     public const string GIZMO_MOVE = "Move";
     public const string GIZMO_ROTATE = "Rotate";
     public const string GIZMO_SCALE = "Scale";
+    public const string GIZMO_RECT = "Rect";
 
     private static readonly string[] TimeScaleChoices = ["0.1x", "0.25x", "0.5x", "1x", "2x"];
     private static readonly float[] TimeScaleValues = [0.1f, 0.25f, 0.5f, 1.0f, 2.0f];
     private static readonly string[] AspectChoices = [ASPECT_FREE, ASPECT_16_9, ASPECT_21_9, ASPECT_4_3, ASPECT_9_16];
-    private static readonly string[] GizmoChoices = [GIZMO_OFF, GIZMO_MOVE, GIZMO_ROTATE, GIZMO_SCALE];
+    private static readonly string[] GizmoChoices = [GIZMO_OFF, GIZMO_MOVE, GIZMO_ROTATE, GIZMO_SCALE, GIZMO_RECT];
+    private static readonly float[] GridSnapSteps = [0.0f, 8.0f, 16.0f, 32.0f, 64.0f];
 
     private const float TOOLBAR_HEIGHT = 34.0f;
     private const float RESIZE_DEBOUNCE_SECONDS = 0.05f;
@@ -70,6 +86,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     public const string PANE_HIERARCHY = "hierarchy";
     public const string PANE_INSPECTOR = "inspector";
     public const string PANE_TOOLS = "tools";
+    public const string PANE_ASSETS = "assets";
 
     public static string DefaultDockLayoutPath => Path.Combine(HexData.Root, "layouts", "horizon_preview_dock.json");
 
@@ -92,6 +109,21 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private readonly Dropdown aspectDropdown;
     private readonly Dropdown gizmoDropdown;
     private readonly Button saveSceneButton;
+    private readonly Button sceneSwitcherButton;
+    private readonly Button sceneCameraButton;
+    private readonly Button undoButton;
+    private readonly Button redoButton;
+    private readonly Button gridSnapButton;
+    private readonly Func<string?> workspaceRootGetter;
+    private readonly Action<Menu, Vector2> showContextMenuAction;
+    private readonly Action<string>? notifyStatusAction;
+    private System.Text.Json.Nodes.JsonObject? lastEditSnapshot;
+    private bool sceneDirty;
+    private bool sceneCameraActive;
+    private double sceneCameraWorldX;
+    private double sceneCameraWorldY;
+    private double sceneCameraZoom = 1.0;
+    private int gridSnapStepIndex;
     private readonly Button attachButton;
     private readonly Button muteButton;
     private readonly Button reloadAssetsButton;
@@ -100,18 +132,24 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private readonly Button hierarchyToggleBtn;
     private readonly Button inspectorToggleBtn;
     private readonly Button toolsToggleBtn;
+    private readonly Button assetsToggleBtn;
     private readonly Button layoutOutlinesBtn;
     private readonly Button physicsOutlinesBtn;
     private readonly Button perfOverlayBtn;
     private readonly Label statusLabel;
     private readonly DockWorkspace dockWorkspace;
+    private readonly HorizonUndoStack undoStack;
     private readonly HorizonHierarchyPanel hierarchyPanel;
     private readonly HorizonViewportSurface surface;
     private readonly HorizonInspectorPanel inspectorPanel;
     private readonly HorizonToolsPanel toolsPanel;
+    private readonly HorizonAssetsPanel assetsPanel;
     private readonly IDawnExternalDockHost? externalDockHost;
     private readonly string? dockLayoutPath;
     private bool suppressDockPersist;
+    private bool gridSnapEnabled;
+    private float gridSize = 16.0f;
+    private float angleSnapDegrees = 15.0f;
 
     private readonly Lock uploadLock = new();
     private readonly List<(Texture Texture, int Frames)> retiredTextures = [];
@@ -145,8 +183,14 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     private float gizmoPollTimer;
     private int gizmoRequestInFlight;
     private readonly Lock gizmoDispatchLock = new();
+    private readonly ConcurrentQueue<Action> pendingUiActions = new();
     private int gizmoApplyInFlight;
-    private (HorizonBridgeServer Bridge, long EntityId, float? Wx, float? Wy, float? Rot, float? Sx, float? Sy)? pendingGizmoApply;
+    private int sessionEpoch;
+    private int cachedAlivePid;
+    private volatile bool cachedPidAlive;
+    private long lastPidCheckTicks;
+    private int pidCheckInFlight;
+    private (HorizonBridgeServer Bridge, long EntityId, int Epoch, float? Wx, float? Wy, float? Wz, float? Yaw, float? Pitch, float? Roll, float? Sx, float? Sy, float? Sz, long TransformId, Quaternion ParentRot)? pendingGizmoApply;
 
     private Texture? activeTexture;
     private float? selectedAspect;
@@ -191,17 +235,33 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     }
 
     public DockWorkspace DockWorkspace => dockWorkspace;
+    public HorizonUndoStack UndoStack => undoStack;
     public HorizonViewportSurface Surface => surface;
     public HorizonHierarchyPanel HierarchyPanel => hierarchyPanel;
     public HorizonInspectorPanel InspectorPanel => inspectorPanel;
     public HorizonToolsPanel ToolsPanel => toolsPanel;
+    public HorizonAssetsPanel AssetsPanel => assetsPanel;
     public bool HierarchyVisible => dockWorkspace.IsPaneVisible(PANE_HIERARCHY);
     public bool InspectorVisible => dockWorkspace.IsPaneVisible(PANE_INSPECTOR);
     public bool ToolsVisible => dockWorkspace.IsPaneVisible(PANE_TOOLS);
+    public bool AssetsVisible => dockWorkspace.IsPaneVisible(PANE_ASSETS);
+    public bool GridSnapEnabled
+    {
+        get => gridSnapEnabled;
+        set
+        {
+            gridSnapEnabled = value;
+            gridSnapButton.Selected = value;
+            gridSnapButton.Tone = value ? UITone.Accent : UITone.Neutral;
+            surface.OnTextureUpdated();
+            requestRedraw();
+        }
+    }
     public bool HasExternalDockedPanes =>
         dockWorkspace.GetExternalZone(PANE_HIERARCHY) is not null
         || dockWorkspace.GetExternalZone(PANE_INSPECTOR) is not null
-        || dockWorkspace.GetExternalZone(PANE_TOOLS) is not null;
+        || dockWorkspace.GetExternalZone(PANE_TOOLS) is not null
+        || dockWorkspace.GetExternalZone(PANE_ASSETS) is not null;
 
     public event Action<long, string, string>? EntityPicked;
 
@@ -220,7 +280,10 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         Action? onHotReloadCSharpPressed = null,
         string? dockLayoutPath = null,
         bool loadSavedDockLayout = true,
-        IDawnExternalDockHost? externalDockHost = null)
+        IDawnExternalDockHost? externalDockHost = null,
+        Func<string?>? workspaceRootProvider = null,
+        Action<string>? onOpenFile = null,
+        Action<string>? notifyStatus = null)
     {
         this.host = host;
         this.said = said;
@@ -313,9 +376,20 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         gizmoDropdown = toolbar.Add(new Dropdown(GizmoChoices)
         {
             Index = showGizmosDefault ? 1 : 0,
-            Tooltip = "Gizmo & picking mode (Off = Play Mode, Q/W/E/R)",
+            Tooltip = "Gizmo & picking mode (Off = Play Mode, Q/W/E/R/T)",
             Size = new Vector2(78.0f, 26.0f),
             OnChanged = OnGizmoModeSelected
+        });
+
+        sceneCameraButton = toolbar.Add(new Button
+        {
+            Icon = "compass",
+            Style = "button_flat",
+            Tone = UITone.Neutral,
+            Animated = false,
+            Tooltip = "Toggle Detached 2D Scene Camera (Pan: Middle/Space+Drag, Zoom: Wheel, Frame: F)",
+            Size = new Vector2(26.0f, 26.0f),
+            OnPressed = ToggleSceneCamera
         });
 
         popOutButton = toolbar.Add(new Button
@@ -363,7 +437,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             Animated = false,
             Tooltip = said("horizon.attach"),
             Size = new Vector2(26.0f, 26.0f),
-            OnPressed = () => host.AttachDebugger()
+            OnPressed = () =>
+            {
+                if (!host.DetachedByHotReload)
+                    host.AttachDebugger();
+            }
         });
 
         saveSceneButton = toolbar.Add(new Button
@@ -375,6 +453,52 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             Tooltip = said("horizon.save_scene"),
             Size = new Vector2(26.0f, 26.0f),
             OnPressed = () => this.onSaveScenePressed()
+        });
+
+        sceneSwitcherButton = toolbar.Add(new Button
+        {
+            Icon = "files",
+            Style = "button_flat",
+            Tone = UITone.Neutral,
+            Animated = false,
+            Tooltip = "Scenes & Edit/Play Snapshots",
+            Size = new Vector2(26.0f, 26.0f),
+            OnPressed = ShowSceneSwitcherMenu
+        });
+
+        undoButton = toolbar.Add(new Button
+        {
+            Icon = "discard",
+            Style = "button_flat",
+            Tone = UITone.Neutral,
+            Animated = false,
+            Tooltip = "Undo scene edit (Ctrl+Z)",
+            Size = new Vector2(26.0f, 26.0f),
+            Enabled = false,
+            OnPressed = () => _ = undoStack?.UndoAsync()
+        });
+
+        redoButton = toolbar.Add(new Button
+        {
+            Icon = "redo",
+            Style = "button_flat",
+            Tone = UITone.Neutral,
+            Animated = false,
+            Tooltip = "Redo scene edit (Ctrl+Y)",
+            Size = new Vector2(26.0f, 26.0f),
+            Enabled = false,
+            OnPressed = () => _ = undoStack?.RedoAsync()
+        });
+
+        gridSnapButton = toolbar.Add(new Button
+        {
+            Icon = "symbol-ruler",
+            Style = "button_flat",
+            Tone = UITone.Neutral,
+            Animated = false,
+            Tooltip = "Cycle 2D Grid & Snap (Off / 8u / 16u / 32u / 64u)",
+            Size = new Vector2(26.0f, 26.0f),
+            OnPressed = CycleGridSnap
         });
 
         toolbar.Add(new ToolbarDivider());
@@ -410,6 +534,17 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             Tooltip = said("horizon.tools"),
             Size = new Vector2(26.0f, 26.0f),
             OnPressed = ToggleTools
+        });
+
+        assetsToggleBtn = toolbar.Add(new Button
+        {
+            Icon = "folder-library",
+            Style = "button_flat",
+            Tone = UITone.Accent,
+            Animated = false,
+            Tooltip = "Project Assets Browser",
+            Size = new Vector2(26.0f, 26.0f),
+            OnPressed = ToggleAssets
         });
 
         toolbar.Add(new ToolbarDivider(17.0f));
@@ -459,38 +594,77 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
         toolbar.Configure(statusLabel, FormatToolbarStatusText, [timeScaleDropdown, aspectDropdown]);
 
-        hierarchyPanel = new HorizonHierarchyPanel(host, said, wakeUi, showContextMenu)
+        Func<string?> resolvedRoot = workspaceRootProvider ?? new Func<string?>(() => null);
+        workspaceRootGetter = resolvedRoot;
+        showContextMenuAction = showContextMenu;
+        notifyStatusAction = notifyStatus;
+
+        undoStack = new HorizonUndoStack(EnqueueUi);
+        hierarchyPanel = new HorizonHierarchyPanel(host, said, wakeUi, showContextMenu, undoStack, resolvedRoot, notifyStatus)
         {
             Fill = UIFill.Both,
             Size = Vector2.Zero
         };
+        hierarchyPanel.SceneModified += MarkSceneDirty;
         surface = new HorizonViewportSurface(this, said)
         {
             Fill = UIFill.Both,
             MinSize = new Vector2(240.0f, 140.0f)
         };
-        inspectorPanel = new HorizonInspectorPanel(host, said, wakeUi, err => InspectorError?.Invoke(err))
+        inspectorPanel = new HorizonInspectorPanel(
+            host,
+            said,
+            wakeUi,
+            err => InspectorError?.Invoke(err),
+            undoStack,
+            id => hierarchyPanel.FindNodeById(id),
+            showContextMenu,
+            onStructureChanged: () => hierarchyPanel.RefreshNow())
         {
             Fill = UIFill.Both,
             Size = Vector2.Zero
         };
-        toolsPanel = new HorizonToolsPanel(host, said, wakeUi)
+        inspectorPanel.SceneModified += MarkSceneDirty;
+        toolsPanel = new HorizonToolsPanel(host, said, wakeUi, onOpenFile)
+        {
+            Fill = UIFill.Both,
+            Size = Vector2.Zero
+        };
+        assetsPanel = new HorizonAssetsPanel(
+            host,
+            resolvedRoot,
+            () => hierarchyPanel.ActiveSceneOrSelectedEntityId,
+            wakeUi,
+            showContextMenu,
+            onOpenFile,
+            notifyStatus,
+            onSceneMutated: () => { MarkSceneDirty(); hierarchyPanel.RefreshNow(); })
         {
             Fill = UIFill.Both,
             Size = Vector2.Zero
         };
 
+        undoStack.Changed += () =>
+        {
+            undoButton.Enabled = undoStack.CanUndo;
+            redoButton.Enabled = undoStack.CanRedo;
+            undoButton.Tooltip = undoStack.CanUndo ? $"Undo {undoStack.UndoLabel} (Ctrl+Z)" : "Undo (Ctrl+Z)";
+            redoButton.Tooltip = undoStack.CanRedo ? $"Redo {undoStack.RedoLabel} (Ctrl+Y)" : "Redo (Ctrl+Y)";
+            wakeUi();
+        };
+
         dockWorkspace = Add(new DockWorkspace
         {
             Fill = UIFill.Both,
-            HeaderHeight = 26.0f,
-            SplitterSize = 5.0f,
             CenterContent = surface,
-            DragOverlayHost = externalDockHost?.OverlayRoot,
-            ExternalZonesProvider = externalDockHost is not null ? () => [.. externalDockHost.GetExternalZones()] : null,
-            OnDockToExternalZone = externalDockHost is not null ? OnDockPaneToExternalZone : null,
-            OnUndockFromExternalZone = externalDockHost is not null ? (pane, zoneId) => externalDockHost.UndockPane(zoneId, pane.Id) : null
+            DragOverlayHost = externalDockHost?.OverlayRoot
         });
+        if (externalDockHost is not null)
+        {
+            IReadOnlyList<DockZoneHost> zones = externalDockHost.Zones;
+            for (int i = 0; i < zones.Count; i++)
+                dockWorkspace.AttachZone(zones[i]);
+        }
         dockWorkspace.OnPaneVisibilityChanged = (id, visible) =>
         {
             SyncPaneContentVisibility(id, visible);
@@ -509,23 +683,29 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         suppressDockPersist = true;
         try
         {
-            dockWorkspace.RegisterPane(new DockPane(PANE_HIERARCHY, "Hierarchy", hierarchyPanel)
+            var hierarchyPane = new DockPane(PANE_HIERARCHY, LocalizeOrFallback("horizon.hierarchy", "Hierarchy"), hierarchyPanel)
             {
                 Icon = "list-tree",
                 DefaultSide = DockSide.Left,
                 DefaultRatio = 0.21f,
                 MinSize = new Vector2(170.0f, 110.0f),
                 DefaultVisible = false
-            });
-            dockWorkspace.RegisterPane(new DockPane(PANE_INSPECTOR, "Inspector", inspectorPanel)
+            };
+            hierarchyPanel.AttachDockPane(hierarchyPane);
+            dockWorkspace.RegisterPane(hierarchyPane);
+
+            var inspectorPane = new DockPane(PANE_INSPECTOR, LocalizeOrFallback("horizon.inspector", "Inspector"), inspectorPanel)
             {
                 Icon = "settings",
                 DefaultSide = DockSide.Right,
                 DefaultRatio = 0.24f,
                 MinSize = new Vector2(190.0f, 110.0f),
                 DefaultVisible = false
-            });
-            dockWorkspace.RegisterPane(new DockPane(PANE_TOOLS, "Tools", toolsPanel)
+            };
+            inspectorPanel.AttachDockPane(inspectorPane);
+            dockWorkspace.RegisterPane(inspectorPane);
+
+            dockWorkspace.RegisterPane(new DockPane(PANE_TOOLS, LocalizeOrFallback("horizon.tools", "Tools"), toolsPanel)
             {
                 Icon = "debug-console",
                 DefaultSide = DockSide.Bottom,
@@ -533,6 +713,18 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                 MinSize = new Vector2(220.0f, 110.0f),
                 DefaultVisible = false
             });
+
+            var assetsPane = new DockPane(PANE_ASSETS, LocalizeOrFallback("horizon.assets", "Assets"), assetsPanel)
+            {
+                Icon = "folder-library",
+                DefaultSide = DockSide.Bottom,
+                DefaultRatio = 0.26f,
+                // Room for the search row, the filter chips and three whole rows, so the list's fade has a row to work over
+                MinSize = new Vector2(220.0f, 150.0f),
+                DefaultVisible = false
+            };
+            assetsPanel.AttachDockPane(assetsPane);
+            dockWorkspace.RegisterPane(assetsPane);
 
             if (loadSavedDockLayout
                 && !string.IsNullOrWhiteSpace(this.dockLayoutPath)
@@ -573,11 +765,15 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         RefreshChrome();
     }
 
-    internal static Vector4 PanelFillColor(UISkin skin) =>
-        skin.PanelColor with { W = MathF.Max(skin.PanelColor.W, 0.96f) };
-
-    internal static Vector4 DividerLineColor(UISkin skin) =>
-        skin.BorderColor.W > 0.02f ? skin.BorderColor : skin.TextColor with { W = 0.12f };
+    private string LocalizeOrFallback(string key, string fallback)
+    {
+        string value = said(key);
+        return string.IsNullOrWhiteSpace(value)
+            || string.Equals(value, key, StringComparison.Ordinal)
+            || value.StartsWith('@')
+            ? fallback
+            : value;
+    }
 
     protected override Vector2 Measure(UISkin skin)
     {
@@ -596,25 +792,29 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         dockWorkspace.ArrangeTree(dockRect);
     }
 
-    private bool OnDockPaneToExternalZone(DockPane pane, string zoneId)
+    internal void EnqueueUi(Action action)
     {
-        if (externalDockHost is null)
-            return false;
+        if (disposed)
+            return;
+        pendingUiActions.Enqueue(action);
+        wakeUi();
+    }
 
-        return externalDockHost.DockPane(
-            zoneId,
-            pane,
-            beginDrag: (id, pt) => dockWorkspace.BeginExternalPaneDrag(id, pt),
-            updateDrag: pt => dockWorkspace.UpdateExternalPaneDrag(pt),
-            endDrag: pt => dockWorkspace.EndExternalPaneDrag(pt),
-            cancelDrag: () => dockWorkspace.CancelExternalPaneDrag(),
-            requestClose: id => dockWorkspace.SetPaneVisible(id, false));
+    internal void DrainUiActions()
+    {
+        while (pendingUiActions.TryDequeue(out Action? action))
+            action();
+        hierarchyPanel.DrainUiActions();
+        inspectorPanel.DrainUiActions();
+        assetsPanel.DrainUiActions();
     }
 
     public void UpdateExternalPanels(float dt)
     {
         if (disposed)
             return;
+
+        DrainUiActions();
 
         if (chromeNeedsRefresh)
         {
@@ -628,6 +828,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             inspectorPanel.UpdatePanel(dt);
         if (dockWorkspace.GetExternalZone(PANE_TOOLS) is not null && ToolsVisible)
             toolsPanel.UpdatePanel(dt);
+        if (dockWorkspace.GetExternalZone(PANE_ASSETS) is not null && AssetsVisible)
+            assetsPanel.UpdatePanel();
     }
 
     public void ToggleHierarchy() => dockWorkspace.TogglePane(PANE_HIERARCHY);
@@ -635,6 +837,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     public void ToggleInspector() => dockWorkspace.TogglePane(PANE_INSPECTOR);
 
     public void ToggleTools() => dockWorkspace.TogglePane(PANE_TOOLS);
+
+    public void ToggleAssets() => dockWorkspace.TogglePane(PANE_ASSETS);
 
     public void ResetDockLayout()
     {
@@ -647,18 +851,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
     private void SyncPaneContentVisibility(string id, bool visible)
     {
-        switch (id)
-        {
-            case PANE_HIERARCHY:
-                hierarchyPanel.Visible = visible;
-                break;
-            case PANE_INSPECTOR:
-                inspectorPanel.Visible = visible;
-                break;
-            case PANE_TOOLS:
-                toolsPanel.Visible = visible;
-                break;
-        }
+        if (id == PANE_ASSETS && visible)
+            assetsPanel.UpdatePanel();
     }
 
     private void SyncAllPaneContentVisibility()
@@ -666,6 +860,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         hierarchyPanel.Visible = HierarchyVisible;
         inspectorPanel.Visible = InspectorVisible;
         toolsPanel.Visible = ToolsVisible;
+        assetsPanel.Visible = AssetsVisible;
     }
 
     private void PersistDockLayout()
@@ -688,6 +883,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         hierarchyToggleBtn.Selected = HierarchyVisible;
         inspectorToggleBtn.Selected = InspectorVisible;
         toolsToggleBtn.Selected = ToolsVisible;
+        assetsToggleBtn.Selected = AssetsVisible;
     }
 
     /// <summary>Updates toolbar chrome, copies newly produced RGBA frames, and flushes debounced resize/input.</summary>
@@ -696,11 +892,15 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         if (disposed || !Visible)
             return;
 
+        DrainUiActions();
+
         if (chromeNeedsRefresh)
         {
             chromeNeedsRefresh = false;
             RefreshChrome();
         }
+
+        RefreshProcessAliveThrottled();
 
         if (host.State is HorizonSessionState.Running or HorizonSessionState.Paused)
         {
@@ -808,9 +1008,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         }
 
         surface.FlushQueuedInput(host);
+        surface.UpdateHoveredHandle();
         hierarchyPanel.UpdatePanel(dt);
         inspectorPanel.UpdatePanel(dt);
         toolsPanel.UpdatePanel(dt);
+        assetsPanel.UpdatePanel();
 
         if (gizmoMode != HorizonGizmoMode.Off
             && selectedEntityId > 0
@@ -864,9 +1066,13 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         stepButton.Enabled = paused;
         popOutButton.Enabled = runningOrPaused;
         popOutButton.Tone = UITone.Neutral;
-        attachButton.Enabled = runningOrPaused && host.GameProcessId > 0 && host.AttachDebuggerHandler is not null;
+        bool canAttach = runningOrPaused && host.GameProcessId > 0 && host.AttachDebuggerHandler is not null && !host.DetachedByHotReload;
+        attachButton.Enabled = canAttach;
         attachButton.Tone = runningOrPaused && host.DetachedByHotReload ? UITone.Warning : UITone.Neutral;
         attachButton.Tinted = runningOrPaused && host.DetachedByHotReload;
+        attachButton.Tooltip = runningOrPaused && host.DetachedByHotReload
+            ? "Debugger detached by Hot Reload (Restart in Debug for breakpoints)"
+            : said("horizon.attach");
         muteButton.Enabled = runningOrPaused;
         muteButton.Icon = host.Muted ? "mute" : "unmute";
         muteButton.Tone = host.Muted ? UITone.Warning : UITone.Neutral;
@@ -876,7 +1082,25 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         reloadAssetsButton.Tone = UITone.Neutral;
         hotReloadCSharpButton.Enabled = runningOrPaused && host.HotReload is not null;
         saveSceneButton.Enabled = runningOrPaused;
-        saveSceneButton.Tone = UITone.Neutral;
+        saveSceneButton.Tone = runningOrPaused && sceneDirty ? UITone.Warning : UITone.Neutral;
+        saveSceneButton.Tinted = runningOrPaused && sceneDirty;
+        saveSceneButton.Tooltip = sceneDirty
+            ? $"{said("horizon.save_scene")} * (unsaved changes)"
+            : said("horizon.save_scene");
+
+        sceneSwitcherButton.Enabled = runningOrPaused;
+        sceneSwitcherButton.Tone = runningOrPaused && lastEditSnapshot is not null ? UITone.Info : UITone.Neutral;
+        sceneSwitcherButton.Tinted = runningOrPaused && lastEditSnapshot is not null;
+
+        bool sceneCamOn = runningOrPaused && sceneCameraActive;
+        sceneCameraButton.Enabled = runningOrPaused;
+        sceneCameraButton.Selected = sceneCamOn;
+        sceneCameraButton.Tone = sceneCamOn ? UITone.Accent : UITone.Neutral;
+        sceneCameraButton.Tinted = sceneCamOn;
+        int zoomPct = sceneCameraZoom > 1e-4 ? (int)Math.Round(100.0 / sceneCameraZoom) : 100;
+        sceneCameraButton.Tooltip = sceneCamOn
+            ? $"Scene View Camera ({zoomPct}%) — Pan: Space+Drag, Zoom: Wheel, Frame: F (click to return to Game Camera)"
+            : "Toggle Detached 2D Scene Camera (Pan: Space+Drag, Zoom: Wheel, Frame: F)";
 
         bool layoutOn = runningOrPaused && host.LayoutOutlines;
         layoutOutlinesBtn.Enabled = runningOrPaused;
@@ -965,7 +1189,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             if (hostState is not (HorizonSessionState.Running or HorizonSessionState.Paused)
                 || importHandle.SourceProcessId <= 0
                 || (hostPid > 0 && importHandle.SourceProcessId != hostPid)
-                || !IsProcessAlive(importHandle.SourceProcessId))
+                || !IsCachedProcessAlive(importHandle.SourceProcessId))
             {
                 return;
             }
@@ -1120,7 +1344,51 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         }
     }
 
-    private static bool IsProcessAlive(int pid)
+    private bool IsCachedProcessAlive(int pid)
+    {
+        if (pid <= 0)
+            return false;
+        int cachedPid = Volatile.Read(ref cachedAlivePid);
+        if (cachedPid == pid)
+            return cachedPidAlive;
+        return host.State is HorizonSessionState.Running or HorizonSessionState.Paused
+            && (host.GameProcessId == 0 || host.GameProcessId == pid);
+    }
+
+    private void RefreshProcessAliveThrottled()
+    {
+        int pid = host.GameProcessId;
+        if (pid <= 0 || host.State is not (HorizonSessionState.Running or HorizonSessionState.Paused))
+        {
+            Volatile.Write(ref cachedAlivePid, 0);
+            cachedPidAlive = false;
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        if (Volatile.Read(ref cachedAlivePid) == pid && (now - lastPidCheckTicks) < Stopwatch.Frequency)
+            return;
+
+        if (Interlocked.CompareExchange(ref pidCheckInFlight, 1, 0) != 0)
+            return;
+
+        lastPidCheckTicks = now;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                bool alive = CheckProcessAliveOffThread(pid);
+                cachedPidAlive = alive;
+                Volatile.Write(ref cachedAlivePid, pid);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref pidCheckInFlight, 0);
+            }
+        });
+    }
+
+    private static bool CheckProcessAliveOffThread(int pid)
     {
         if (pid <= 0)
             return false;
@@ -1162,6 +1430,9 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
     internal void ClearTextureOnSessionEnd(bool crashed = false)
     {
+        Interlocked.Increment(ref sessionEpoch);
+        lock (gizmoDispatchLock)
+            pendingGizmoApply = null;
         ClearFrameTexturesOnly();
         chromeNeedsRefresh = false;
         selectedEntityId = 0;
@@ -1171,6 +1442,15 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         pendingExternalSelection = null;
         lastSentWidth = 0;
         lastSentHeight = 0;
+        lastEditSnapshot = null;
+        sceneDirty = false;
+        sceneCameraActive = false;
+        sceneCameraWorldX = 0.0;
+        sceneCameraWorldY = 0.0;
+        sceneCameraZoom = 1.0;
+        Volatile.Write(ref cachedAlivePid, 0);
+        cachedPidAlive = false;
+        undoStack.Clear();
         hierarchyPanel.ClearSessionState();
         inspectorPanel.ClearSessionState(crashed);
         toolsPanel.ClearSessionState();
@@ -1255,11 +1535,296 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         _ => null
     };
 
+    public void MarkSceneDirty()
+    {
+        if (sceneDirty) return;
+        sceneDirty = true;
+        chromeNeedsRefresh = true;
+        wakeUi();
+    }
+
+    public void ClearSceneDirty()
+    {
+        if (!sceneDirty) return;
+        sceneDirty = false;
+        chromeNeedsRefresh = true;
+        wakeUi();
+    }
+
+    private void CycleGridSnap()
+    {
+        gridSnapStepIndex = (gridSnapStepIndex + 1) % GridSnapSteps.Length;
+        float step = GridSnapSteps[gridSnapStepIndex];
+        gridSize = step > 0.0f ? step : 16.0f;
+        GridSnapEnabled = step > 0.0f;
+        gridSnapButton.Tooltip = step > 0.0f
+            ? $"2D Grid & Snap: {step:0}u / {angleSnapDegrees:0} deg (click to cycle)"
+            : "2D Grid & Snap: Off (click to cycle 8 / 16 / 32 / 64)";
+    }
+
+    public void ToggleSceneCamera()
+    {
+        if (host.Bridge is not { IsConnected: true } bridge)
+            return;
+
+        bool next = !sceneCameraActive;
+        sceneCameraActive = next;
+        if (!next)
+        {
+            sceneCameraWorldX = 0.0;
+            sceneCameraWorldY = 0.0;
+            sceneCameraZoom = 1.0;
+        }
+        chromeNeedsRefresh = true;
+        requestRedraw();
+
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HorizonEditorCameraResult res = await bridge.SetEditorCameraAsync(enabled: next, reset: !next).ConfigureAwait(false);
+                EnqueueUi(() =>
+                {
+                    if (epoch != Volatile.Read(ref sessionEpoch))
+                        return;
+                    if (res.Ok)
+                    {
+                        sceneCameraActive = res.Enabled;
+                        sceneCameraWorldX = res.X;
+                        sceneCameraWorldY = res.Y;
+                        sceneCameraZoom = res.Zoom > 0.0 ? res.Zoom : 1.0;
+                    }
+                    else
+                    {
+                        sceneCameraActive = false;
+                        notifyStatusAction?.Invoke(res.Error ?? "Scene Camera requires a 2D camera.");
+                    }
+                    chromeNeedsRefresh = true;
+                    requestRedraw();
+                });
+            }
+            catch { }
+        });
+    }
+
+    public void FrameSelectedEntity()
+    {
+        if (selectedEntityId <= 0 || host.Bridge is not { IsConnected: true } bridge)
+            return;
+
+        long targetId = selectedEntityId;
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HorizonEditorCameraResult res = await bridge.SetEditorCameraAsync(enabled: true, frameEntityId: targetId).ConfigureAwait(false);
+                if (res.Ok)
+                {
+                    EnqueueUi(() =>
+                    {
+                        if (epoch != Volatile.Read(ref sessionEpoch))
+                            return;
+                        sceneCameraActive = res.Enabled;
+                        sceneCameraWorldX = res.X;
+                        sceneCameraWorldY = res.Y;
+                        sceneCameraZoom = res.Zoom > 0.0 ? res.Zoom : 1.0;
+                        gizmoPollTimer = 0.0f;
+                        chromeNeedsRefresh = true;
+                        requestRedraw();
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    private void PanSceneCameraByWorld(double dxWorld, double dyWorld)
+    {
+        if (!sceneCameraActive || host.Bridge is not { IsConnected: true } bridge)
+            return;
+
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HorizonEditorCameraResult res = await bridge.SetEditorCameraAsync(enabled: true, deltaX: dxWorld, deltaY: dyWorld).ConfigureAwait(false);
+                if (res.Ok)
+                {
+                    EnqueueUi(() =>
+                    {
+                        if (epoch != Volatile.Read(ref sessionEpoch))
+                            return;
+                        sceneCameraWorldX = res.X;
+                        sceneCameraWorldY = res.Y;
+                        sceneCameraZoom = res.Zoom > 0.0 ? res.Zoom : sceneCameraZoom;
+                        gizmoPollTimer = 0.0f;
+                        requestRedraw();
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    private void ZoomSceneCamera(double factor)
+    {
+        if (!sceneCameraActive || host.Bridge is not { IsConnected: true } bridge)
+            return;
+
+        double nextZoom = Math.Clamp(sceneCameraZoom * factor, 0.08, 12.0);
+        sceneCameraZoom = nextZoom;
+        chromeNeedsRefresh = true;
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HorizonEditorCameraResult res = await bridge.SetEditorCameraAsync(enabled: true, zoom: nextZoom).ConfigureAwait(false);
+                if (res.Ok)
+                {
+                    EnqueueUi(() =>
+                    {
+                        if (epoch != Volatile.Read(ref sessionEpoch))
+                            return;
+                        sceneCameraWorldX = res.X;
+                        sceneCameraWorldY = res.Y;
+                        sceneCameraZoom = res.Zoom > 0.0 ? res.Zoom : nextZoom;
+                        gizmoPollTimer = 0.0f;
+                        chromeNeedsRefresh = true;
+                        requestRedraw();
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    private void CaptureEditSnapshot()
+    {
+        if (host.Bridge is not { IsConnected: true } bridge)
+            return;
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                System.Text.Json.Nodes.JsonObject? snap = await bridge.CaptureStateSnapshotAsync().ConfigureAwait(false);
+                if (snap is not null)
+                {
+                    EnqueueUi(() =>
+                    {
+                        if (epoch != Volatile.Read(ref sessionEpoch))
+                            return;
+                        lastEditSnapshot = snap;
+                        notifyStatusAction?.Invoke("Captured scene edit snapshot.");
+                        chromeNeedsRefresh = true;
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    private void RevertToEditSnapshot()
+    {
+        if (lastEditSnapshot is not { } snap || host.Bridge is not { IsConnected: true } bridge)
+            return;
+        int epoch = Volatile.Read(ref sessionEpoch);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HorizonStateRestoredResult res = await bridge.RestoreStateSnapshotAsync(snap).ConfigureAwait(false);
+                EnqueueUi(() =>
+                {
+                    if (epoch != Volatile.Read(ref sessionEpoch))
+                        return;
+                    notifyStatusAction?.Invoke(res.Ok
+                        ? $"Reverted scene to snapshot ({res.RestoredCount} states restored)."
+                        : $"Snapshot restore failed: {res.Error}");
+                    hierarchyPanel.RefreshNow();
+                    gizmoPollTimer = 0.0f;
+                });
+            }
+            catch { }
+        });
+    }
+
+    private void ShowSceneSwitcherMenu()
+    {
+        if (host.Bridge is not { IsConnected: true } bridge)
+            return;
+
+        var menu = new Menu("Scenes & Snapshots");
+        menu.Add("Save Active Scene (.scene.hor)", () => onSaveScenePressed(), icon: "save");
+        menu.Add("Capture Edit Snapshot", CaptureEditSnapshot, icon: "bookmark");
+        if (lastEditSnapshot is not null)
+            menu.Add("Revert to Edit Snapshot", RevertToEditSnapshot, icon: "discard", tone: UITone.Warning);
+
+        string? root = workspaceRootGetter();
+        if (!string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
+        {
+            var scenes = new List<string>();
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(root, "*.scene.hor", SearchOption.AllDirectories))
+                {
+                    if (file.Contains("\\bin\\", StringComparison.OrdinalIgnoreCase)
+                        || file.Contains("\\obj\\", StringComparison.OrdinalIgnoreCase)
+                        || file.Contains("/bin/", StringComparison.OrdinalIgnoreCase)
+                        || file.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    scenes.Add(file);
+                    if (scenes.Count >= 24) break;
+                }
+            }
+            catch { }
+
+            if (scenes.Count > 0)
+            {
+                menu.AddSeparator();
+                foreach (string scenePath in scenes.OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+                {
+                    string captured = scenePath;
+                    string label = Path.GetFileName(captured);
+                    menu.Add($"Load {label}", () =>
+                    {
+                        int epoch = Volatile.Read(ref sessionEpoch);
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                HorizonSceneLoadedResult res = await bridge.LoadSceneHorAsync(captured).ConfigureAwait(false);
+                                EnqueueUi(() =>
+                                {
+                                    if (epoch != Volatile.Read(ref sessionEpoch))
+                                        return;
+                                    notifyStatusAction?.Invoke(res.Ok
+                                        ? $"Loaded scene {label} ({res.EntityCount} entities)"
+                                        : $"Scene load failed: {res.Error}");
+                                    ClearSceneDirty();
+                                    hierarchyPanel.RefreshNow();
+                                });
+                            }
+                            catch { }
+                        });
+                    }, icon: "globe");
+                }
+            }
+        }
+
+        showContextMenuAction(menu, new Vector2(sceneSwitcherButton.Bounds.Min.X, sceneSwitcherButton.Bounds.Min.Y));
+    }
+
     internal static HorizonGizmoMode ParseGizmoMode(string? choice) => choice switch
     {
         GIZMO_MOVE => HorizonGizmoMode.Move,
         GIZMO_ROTATE => HorizonGizmoMode.Rotate,
         GIZMO_SCALE => HorizonGizmoMode.Scale,
+        GIZMO_RECT => HorizonGizmoMode.Rect,
         _ => HorizonGizmoMode.Off
     };
 
@@ -1276,6 +1841,52 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             drawRect.Max.Y - ny * drawRect.Height);
     }
 
+    /// <summary>Projects a 2D entity's world Size around <paramref name="centerUi"/> into a UI rectangle for the Rect gizmo.</summary>
+    internal static UIRect ComputeEntityRectUi(HorizonGizmoStateResult gz, Vector2 centerUi, UIRect drawRect, int gameWidth, int gameHeight)
+    {
+        float pxPerUiX = drawRect.Width > 0 && gameWidth > 0 ? drawRect.Width / gameWidth : 1.0f;
+        float pxPerUiY = drawRect.Height > 0 && gameHeight > 0 ? drawRect.Height / gameHeight : 1.0f;
+        float wUi = gz.UnitsPerPixelX > 1e-6 ? (float)(Math.Abs(gz.ScaleX) / gz.UnitsPerPixelX) * pxPerUiX : 64.0f;
+        float hUi = gz.UnitsPerPixelY > 1e-6 ? (float)(Math.Abs(gz.ScaleY) / gz.UnitsPerPixelY) * pxPerUiY : 64.0f;
+        wUi = Math.Clamp(wUi, 20.0f, MathF.Max(20.0f, drawRect.Width * 1.5f));
+        hUi = Math.Clamp(hUi, 20.0f, MathF.Max(20.0f, drawRect.Height * 1.5f));
+        return UIRect.FromCenter(centerUi, new Vector2(wUi, hUi));
+    }
+
+    internal static Vector2 ScreenAxisToUiDirection(double axisScreenX, double axisScreenY, UIRect drawRect, int gameWidth, int gameHeight, Vector2 fallback)
+    {
+        float scaleX = drawRect.Width > 0.0f && gameWidth > 0 ? drawRect.Width / gameWidth : 1.0f;
+        float scaleY = drawRect.Height > 0.0f && gameHeight > 0 ? drawRect.Height / gameHeight : 1.0f;
+        var v = new Vector2((float)axisScreenX * scaleX, -(float)axisScreenY * scaleY);
+        float lenSq = v.LengthSquared();
+        return lenSq > 1e-6f ? v / MathF.Sqrt(lenSq) : fallback;
+    }
+
+    internal static (Vector2 AxisX, Vector2 AxisY, Vector2 AxisZ) ComputeGizmoUiAxes(
+        HorizonGizmoStateResult gz,
+        UIRect drawRect,
+        int gameWidth,
+        int gameHeight)
+    {
+        if (!gz.Is3D)
+            return (new Vector2(1.0f, 0.0f), new Vector2(0.0f, 1.0f), new Vector2(-0.70710678f, -0.70710678f));
+
+        Vector2 ax = ScreenAxisToUiDirection(gz.AxisXX, gz.AxisXY, drawRect, gameWidth, gameHeight, new Vector2(1.0f, 0.0f));
+        Vector2 ay = ScreenAxisToUiDirection(gz.AxisYX, gz.AxisYY, drawRect, gameWidth, gameHeight, new Vector2(0.0f, 1.0f));
+        Vector2 az = ScreenAxisToUiDirection(gz.AxisZX, gz.AxisZY, drawRect, gameWidth, gameHeight, new Vector2(-0.70710678f, -0.70710678f));
+        return (ax, ay, az);
+    }
+
+    private static float DistancePointToSegment(Vector2 point, Vector2 a, Vector2 b)
+    {
+        Vector2 ab = b - a;
+        float lenSq = ab.LengthSquared();
+        if (lenSq <= 1e-6f)
+            return Vector2.Distance(point, a);
+        float t = Math.Clamp(Vector2.Dot(point - a, ab) / lenSq, 0.0f, 1.0f);
+        return Vector2.Distance(point, a + ab * t);
+    }
+
     /// <summary>Hit-tests transform gizmo handles around <paramref name="centerUi"/> in UI units.</summary>
     internal static HorizonGizmoHandle HitTestGizmoHandle(
         Vector2 pointUi,
@@ -1283,34 +1894,113 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         HorizonGizmoMode mode,
         float armLength = 56.0f,
         float rotateRadius = 44.0f,
-        float tolerance = 11.0f)
+        float tolerance = 11.0f,
+        UIRect? rectUi = null) =>
+        HitTestGizmoHandle(pointUi, centerUi, mode, is3D: false, armLength: armLength, rotateRadius: rotateRadius, tolerance: tolerance, rectUi: rectUi);
+
+    /// <summary>Hit-tests 2D or 3D transform gizmo handles around <paramref name="centerUi"/> in UI units.</summary>
+    internal static HorizonGizmoHandle HitTestGizmoHandle(
+        Vector2 pointUi,
+        Vector2 centerUi,
+        HorizonGizmoMode mode,
+        bool is3D,
+        Vector2? axisXUi = null,
+        Vector2? axisYUi = null,
+        Vector2? axisZUi = null,
+        float armLength = 56.0f,
+        float rotateRadius = 44.0f,
+        float tolerance = 11.0f,
+        UIRect? rectUi = null)
     {
         if (mode == HorizonGizmoMode.Off)
             return HorizonGizmoHandle.None;
 
+        if (mode == HorizonGizmoMode.Rect && rectUi is { IsEmpty: false } r)
+        {
+            (HorizonGizmoHandle Handle, Vector2 Pt)[] pts =
+            [
+                (HorizonGizmoHandle.RectNW, new Vector2(r.Min.X, r.Max.Y)),
+                (HorizonGizmoHandle.RectNE, new Vector2(r.Max.X, r.Max.Y)),
+                (HorizonGizmoHandle.RectSW, new Vector2(r.Min.X, r.Min.Y)),
+                (HorizonGizmoHandle.RectSE, new Vector2(r.Max.X, r.Min.Y)),
+                (HorizonGizmoHandle.RectN, new Vector2(r.Center.X, r.Max.Y)),
+                (HorizonGizmoHandle.RectS, new Vector2(r.Center.X, r.Min.Y)),
+                (HorizonGizmoHandle.RectW, new Vector2(r.Min.X, r.Center.Y)),
+                (HorizonGizmoHandle.RectE, new Vector2(r.Max.X, r.Center.Y))
+            ];
+            for (int i = 0; i < pts.Length; i++)
+            {
+                if (Vector2.Distance(pointUi, pts[i].Pt) <= tolerance)
+                    return pts[i].Handle;
+            }
+            return r.Contains(pointUi) ? HorizonGizmoHandle.Center : HorizonGizmoHandle.None;
+        }
+
         float distCenter = Vector2.Distance(pointUi, centerUi);
         if (mode == HorizonGizmoMode.Rotate)
+        {
+            if (is3D)
+            {
+                float ringTol = MathF.Min(tolerance, 7.0f);
+                float pitchRadius = rotateRadius * 0.68f; // ~30
+                float rollRadius = rotateRadius * 1.32f;  // ~58
+                float dYaw = MathF.Abs(distCenter - rotateRadius);
+                float dPitch = MathF.Abs(distCenter - pitchRadius);
+                float dRoll = MathF.Abs(distCenter - rollRadius);
+
+                HorizonGizmoHandle bestRing = HorizonGizmoHandle.None;
+                float bestRingDist = ringTol;
+                if (dYaw <= bestRingDist) { bestRingDist = dYaw; bestRing = HorizonGizmoHandle.RotateRing; }
+                if (dPitch <= bestRingDist) { bestRingDist = dPitch; bestRing = HorizonGizmoHandle.RotatePitch; }
+                if (dRoll <= bestRingDist) { bestRing = HorizonGizmoHandle.RotateRoll; }
+                return bestRing;
+            }
             return MathF.Abs(distCenter - rotateRadius) <= tolerance ? HorizonGizmoHandle.RotateRing : HorizonGizmoHandle.None;
+        }
 
         if (distCenter <= tolerance)
-            return HorizonGizmoHandle.Center;
+            return mode == HorizonGizmoMode.Scale ? HorizonGizmoHandle.ScaleUniform : HorizonGizmoHandle.Center;
 
-        if (pointUi.X >= centerUi.X && pointUi.X <= centerUi.X + armLength + tolerance
-            && MathF.Abs(pointUi.Y - centerUi.Y) <= tolerance)
+        Vector2 dirX = axisXUi ?? new Vector2(1.0f, 0.0f);
+        Vector2 dirY = axisYUi ?? new Vector2(0.0f, 1.0f);
+        Vector2 dirZ = axisZUi ?? new Vector2(-0.70710678f, -0.70710678f);
+
+        float dX = DistancePointToSegment(pointUi, centerUi, centerUi + dirX * armLength);
+        float dY = DistancePointToSegment(pointUi, centerUi, centerUi + dirY * armLength);
+        float dZ = is3D ? DistancePointToSegment(pointUi, centerUi, centerUi + dirZ * armLength) : float.MaxValue;
+
+        HorizonGizmoHandle best = HorizonGizmoHandle.None;
+        float bestDist = tolerance;
+        if (dX <= bestDist)
         {
-            return mode == HorizonGizmoMode.Scale ? HorizonGizmoHandle.ScaleX : HorizonGizmoHandle.AxisX;
+            bestDist = dX;
+            best = mode == HorizonGizmoMode.Scale ? HorizonGizmoHandle.ScaleX : HorizonGizmoHandle.AxisX;
+        }
+        if (dY <= bestDist)
+        {
+            bestDist = dY;
+            best = mode == HorizonGizmoMode.Scale ? HorizonGizmoHandle.ScaleY : HorizonGizmoHandle.AxisY;
+        }
+        if (dZ <= bestDist)
+        {
+            best = mode == HorizonGizmoMode.Scale ? HorizonGizmoHandle.ScaleZ : HorizonGizmoHandle.AxisZ;
         }
 
-        if (pointUi.Y >= centerUi.Y && pointUi.Y <= centerUi.Y + armLength + tolerance
-            && MathF.Abs(pointUi.X - centerUi.X) <= tolerance)
-        {
-            return mode == HorizonGizmoMode.Scale ? HorizonGizmoHandle.ScaleY : HorizonGizmoHandle.AxisY;
-        }
-
-        return HorizonGizmoHandle.None;
+        return best;
     }
 
-    /// <summary>Computes updated entity transform values from a gizmo drag delta using camera world units per pixel.</summary>
+    internal readonly record struct GizmoDragTransformResult(
+        float? WorldX = null,
+        float? WorldY = null,
+        float? WorldZ = null,
+        float? Rotation = null,
+        float? Pitch = null,
+        float? Roll = null,
+        float? ScaleX = null,
+        float? ScaleY = null,
+        float? ScaleZ = null);
+
+    /// <summary>Computes updated entity transform values from a gizmo drag delta using camera world units per pixel and optional grid/angle snapping.</summary>
     internal static (float? WorldX, float? WorldY, float? Rotation, float? ScaleX, float? ScaleY) ComputeGizmoDragTransform(
         HorizonGizmoHandle handle,
         HorizonGizmoStateResult startState,
@@ -1319,45 +2009,212 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         Vector2 centerUi,
         UIRect drawRect,
         int gameWidth,
-        int gameHeight)
+        int gameHeight,
+        float gridSnap = 0.0f,
+        float angleSnap = 0.0f)
+    {
+        GizmoDragTransformResult full = ComputeGizmoDragTransform3D(
+            handle, startState, startUi, currentUi, centerUi, drawRect, gameWidth, gameHeight, gridSnap, angleSnap);
+        return (full.WorldX, full.WorldY, full.Rotation, full.ScaleX, full.ScaleY);
+    }
+
+    /// <summary>Computes updated 2D or 3D entity transform values from a gizmo drag delta including Z-axis translate/scale and Pitch/Roll rotation.</summary>
+    internal static GizmoDragTransformResult ComputeGizmoDragTransform3D(
+        HorizonGizmoHandle handle,
+        HorizonGizmoStateResult startState,
+        Vector2 startUi,
+        Vector2 currentUi,
+        Vector2 centerUi,
+        UIRect drawRect,
+        int gameWidth,
+        int gameHeight,
+        float gridSnap = 0.0f,
+        float angleSnap = 0.0f)
     {
         float scaleXRatio = drawRect.Width > 0 && gameWidth > 0 ? gameWidth / drawRect.Width : 1.0f;
         float scaleYRatio = drawRect.Height > 0 && gameHeight > 0 ? gameHeight / drawRect.Height : 1.0f;
-        float dxGamePixels = (currentUi.X - startUi.X) * scaleXRatio;
+        Vector2 dragUi = currentUi - startUi;
+        float dxGamePixels = dragUi.X * scaleXRatio;
         // Horizon UI Y grows upward while world cameras project +Y upward; keep sign aligned with UI drag direction.
-        float dyGamePixels = (currentUi.Y - startUi.Y) * scaleYRatio;
+        float dyGamePixels = dragUi.Y * scaleYRatio;
         float dxWorld = dxGamePixels * (float)startState.UnitsPerPixelX;
         float dyWorld = dyGamePixels * (float)startState.UnitsPerPixelY;
+        var (axUi, ayUi, azUi) = ComputeGizmoUiAxes(startState, drawRect, gameWidth, gameHeight);
+        float avgScaleRatio = (scaleXRatio + scaleYRatio) * 0.5f;
+        double avgUpp = (startState.UnitsPerPixelX + startState.UnitsPerPixelY) * 0.5;
+
+        static float SnapVal(float v, float step) => step > 0.0f ? MathF.Round(v / step) * step : v;
 
         switch (handle)
         {
             case HorizonGizmoHandle.Center:
-                return ((float)startState.WorldX + dxWorld, (float)startState.WorldY + dyWorld, null, null, null);
+                return new GizmoDragTransformResult(
+                    WorldX: SnapVal((float)startState.WorldX + dxWorld, gridSnap),
+                    WorldY: SnapVal((float)startState.WorldY + dyWorld, gridSnap));
             case HorizonGizmoHandle.AxisX:
-                return ((float)startState.WorldX + dxWorld, null, null, null, null);
+            {
+                float deltaX = startState.Is3D
+                    ? Vector2.Dot(dragUi, axUi) * avgScaleRatio * (float)startState.UnitsPerPixelX
+                    : dxWorld;
+                return new GizmoDragTransformResult(WorldX: SnapVal((float)startState.WorldX + deltaX, gridSnap));
+            }
             case HorizonGizmoHandle.AxisY:
-                return (null, (float)startState.WorldY + dyWorld, null, null, null);
+            {
+                float deltaY = startState.Is3D
+                    ? Vector2.Dot(dragUi, ayUi) * avgScaleRatio * (float)startState.UnitsPerPixelY
+                    : dyWorld;
+                return new GizmoDragTransformResult(WorldY: SnapVal((float)startState.WorldY + deltaY, gridSnap));
+            }
+            case HorizonGizmoHandle.AxisZ:
+            {
+                float deltaZ = Vector2.Dot(dragUi, azUi) * avgScaleRatio * (float)avgUpp;
+                return new GizmoDragTransformResult(WorldZ: SnapVal((float)startState.WorldZ + deltaZ, gridSnap));
+            }
             case HorizonGizmoHandle.RotateRing:
             {
                 float startAngle = MathF.Atan2(startUi.Y - centerUi.Y, startUi.X - centerUi.X);
                 float curAngle = MathF.Atan2(currentUi.Y - centerUi.Y, currentUi.X - centerUi.X);
                 float deltaDeg = (curAngle - startAngle) * (180.0f / MathF.PI);
-                return (null, null, (float)startState.Rotation + deltaDeg, null, null);
+                return new GizmoDragTransformResult(Rotation: SnapVal((float)startState.Rotation + deltaDeg, angleSnap));
+            }
+            case HorizonGizmoHandle.RotatePitch:
+            {
+                float startAngle = MathF.Atan2(startUi.Y - centerUi.Y, startUi.X - centerUi.X);
+                float curAngle = MathF.Atan2(currentUi.Y - centerUi.Y, currentUi.X - centerUi.X);
+                float deltaDeg = (curAngle - startAngle) * (180.0f / MathF.PI);
+                return new GizmoDragTransformResult(Pitch: SnapVal((float)startState.Pitch + deltaDeg, angleSnap));
+            }
+            case HorizonGizmoHandle.RotateRoll:
+            {
+                float startAngle = MathF.Atan2(startUi.Y - centerUi.Y, startUi.X - centerUi.X);
+                float curAngle = MathF.Atan2(currentUi.Y - centerUi.Y, currentUi.X - centerUi.X);
+                float deltaDeg = (curAngle - startAngle) * (180.0f / MathF.PI);
+                return new GizmoDragTransformResult(Roll: SnapVal((float)startState.Roll + deltaDeg, angleSnap));
             }
             case HorizonGizmoHandle.ScaleX:
             {
-                float factorX = MathF.Max(0.05f, 1.0f + (currentUi.X - startUi.X) * 0.01f);
+                float proj = startState.Is3D ? Vector2.Dot(dragUi, axUi) : dragUi.X;
+                float factorX = MathF.Max(0.05f, 1.0f + proj * 0.01f);
                 float sx = MathF.Max(0.005f, (float)startState.ScaleX * factorX);
-                return (null, null, null, sx, null);
+                return new GizmoDragTransformResult(ScaleX: sx);
             }
             case HorizonGizmoHandle.ScaleY:
             {
-                float factorY = MathF.Max(0.05f, 1.0f + (currentUi.Y - startUi.Y) * 0.01f);
+                float proj = startState.Is3D ? Vector2.Dot(dragUi, ayUi) : dragUi.Y;
+                float factorY = MathF.Max(0.05f, 1.0f + proj * 0.01f);
                 float sy = MathF.Max(0.005f, (float)startState.ScaleY * factorY);
-                return (null, null, null, null, sy);
+                return new GizmoDragTransformResult(ScaleY: sy);
+            }
+            case HorizonGizmoHandle.ScaleZ:
+            {
+                float proj = Vector2.Dot(dragUi, azUi);
+                float factorZ = MathF.Max(0.05f, 1.0f + proj * 0.01f);
+                float sz = MathF.Max(0.005f, (float)startState.ScaleZ * factorZ);
+                return new GizmoDragTransformResult(ScaleZ: sz);
+            }
+            case HorizonGizmoHandle.ScaleUniform:
+            {
+                float factor = MathF.Max(0.05f, 1.0f + (dragUi.X + dragUi.Y) * 0.008f);
+                float sx = MathF.Max(0.005f, (float)startState.ScaleX * factor);
+                float sy = MathF.Max(0.005f, (float)startState.ScaleY * factor);
+                float? sz = startState.Is3D ? MathF.Max(0.005f, (float)startState.ScaleZ * factor) : null;
+                return new GizmoDragTransformResult(ScaleX: sx, ScaleY: sy, ScaleZ: sz);
+            }
+            case HorizonGizmoHandle.RectE:
+            case HorizonGizmoHandle.RectW:
+            case HorizonGizmoHandle.RectN:
+            case HorizonGizmoHandle.RectS:
+            case HorizonGizmoHandle.RectNE:
+            case HorizonGizmoHandle.RectNW:
+            case HorizonGizmoHandle.RectSE:
+            case HorizonGizmoHandle.RectSW:
+            {
+                bool east = handle is HorizonGizmoHandle.RectE or HorizonGizmoHandle.RectNE or HorizonGizmoHandle.RectSE;
+                bool west = handle is HorizonGizmoHandle.RectW or HorizonGizmoHandle.RectNW or HorizonGizmoHandle.RectSW;
+                bool north = handle is HorizonGizmoHandle.RectN or HorizonGizmoHandle.RectNE or HorizonGizmoHandle.RectNW;
+                bool south = handle is HorizonGizmoHandle.RectS or HorizonGizmoHandle.RectSE or HorizonGizmoHandle.RectSW;
+
+                float? outX = null, outY = null, outSx = null, outSy = null;
+                if (east || west)
+                {
+                    float deltaW = east ? dxWorld : -dxWorld;
+                    float newW = MathF.Max(4.0f, SnapVal((float)startState.ScaleX + deltaW, gridSnap));
+                    float actualDeltaW = newW - (float)startState.ScaleX;
+                    outSx = newW;
+                    outX = (float)startState.WorldX + (east ? actualDeltaW * 0.5f : -actualDeltaW * 0.5f);
+                }
+                if (north || south)
+                {
+                    float deltaH = north ? dyWorld : -dyWorld;
+                    float newH = MathF.Max(4.0f, SnapVal((float)startState.ScaleY + deltaH, gridSnap));
+                    float actualDeltaH = newH - (float)startState.ScaleY;
+                    outSy = newH;
+                    outY = (float)startState.WorldY + (north ? actualDeltaH * 0.5f : -actualDeltaH * 0.5f);
+                }
+                return new GizmoDragTransformResult(WorldX: outX, WorldY: outY, ScaleX: outSx, ScaleY: outSy);
             }
             default:
-                return (null, null, null, null, null);
+                return default;
+        }
+    }
+
+    internal static void ComputeWorldAlignedGridLines(
+        UIRect drawRect,
+        int gameWidth,
+        int gameHeight,
+        float worldGridStep,
+        double refWorldX,
+        double refWorldY,
+        double refScreenX,
+        double refScreenY,
+        double unitsPerPixelX,
+        double unitsPerPixelY,
+        List<(float UiX, bool IsOrigin)> verticalLines,
+        List<(float UiY, bool IsOrigin)> horizontalLines)
+    {
+        verticalLines.Clear();
+        horizontalLines.Clear();
+
+        if (drawRect.Width <= 1.0f || drawRect.Height <= 1.0f || gameWidth <= 0 || gameHeight <= 0 || worldGridStep <= 0.0f)
+            return;
+
+        double uppX = double.IsFinite(unitsPerPixelX) && unitsPerPixelX > 1e-9 ? unitsPerPixelX : 1.0;
+        double uppY = double.IsFinite(unitsPerPixelY) && unitsPerPixelY > 1e-9 ? unitsPerPixelY : 1.0;
+
+        Vector2 refUi = GameScreenToUiPoint(refScreenX, refScreenY, drawRect, gameWidth, gameHeight);
+        double worldPerUiX = uppX * (gameWidth / (double)drawRect.Width);
+        double worldPerUiY = uppY * (gameHeight / (double)drawRect.Height);
+
+        double stepX = worldGridStep;
+        while (stepX / worldPerUiX < 8.0 && stepX < 1_000_000.0)
+            stepX *= 2.0;
+
+        double stepY = worldGridStep;
+        while (stepY / worldPerUiY < 8.0 && stepY < 1_000_000.0)
+            stepY *= 2.0;
+
+        double minWorldX = refWorldX + (drawRect.Min.X - refUi.X) * worldPerUiX;
+        double maxWorldX = refWorldX + (drawRect.Max.X - refUi.X) * worldPerUiX;
+        long startIx = (long)Math.Ceiling(minWorldX / stepX);
+        long endIx = (long)Math.Floor(maxWorldX / stepX);
+        for (long ix = startIx; ix <= endIx && verticalLines.Count < 256; ix++)
+        {
+            double wx = ix * stepX;
+            float uiX = refUi.X + (float)((wx - refWorldX) / worldPerUiX);
+            if (uiX >= drawRect.Min.X && uiX <= drawRect.Max.X)
+                verticalLines.Add((uiX, ix == 0));
+        }
+
+        double minWorldY = refWorldY + (drawRect.Min.Y - refUi.Y) * worldPerUiY;
+        double maxWorldY = refWorldY + (drawRect.Max.Y - refUi.Y) * worldPerUiY;
+        long startIy = (long)Math.Ceiling(minWorldY / stepY);
+        long endIy = (long)Math.Floor(maxWorldY / stepY);
+        for (long iy = startIy; iy <= endIy && horizontalLines.Count < 256; iy++)
+        {
+            double wy = iy * stepY;
+            float uiY = refUi.Y + (float)((wy - refWorldY) / worldPerUiY);
+            if (uiY >= drawRect.Min.Y && uiY <= drawRect.Max.Y)
+                horizontalLines.Add((uiY, iy == 0));
         }
     }
 
@@ -1387,7 +2244,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         }
     }
 
-    private float DisplayScale() => Module?.Compositor.Scale is { } s and > 0.0f ? s : 1.0f;
+    private float DisplayScale() => Module?.Compositor.UIScale is { } s and > 0.0f ? s : 1.0f;
 
     private void OnPlayOrStopClicked()
     {
@@ -1430,13 +2287,17 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         if (Interlocked.CompareExchange(ref gizmoRequestInFlight, 1, 0) != 0)
             return;
 
+        int epoch = Volatile.Read(ref sessionEpoch);
         _ = Task.Run(async () =>
         {
             try
             {
                 HorizonGizmoStateResult res = await bridge.GetGizmoStateAsync(entityId, gw, gh).ConfigureAwait(false);
-                Volatile.Write(ref pendingGizmoState, res);
-                wakeUi();
+                if (epoch == Volatile.Read(ref sessionEpoch))
+                {
+                    Volatile.Write(ref pendingGizmoState, res);
+                    wakeUi();
+                }
             }
             catch
             {
@@ -1450,13 +2311,17 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
     private void RequestPickEntityAsync(HorizonBridgeServer bridge, float gx, float gy, int gw, int gh)
     {
+        int epoch = Volatile.Read(ref sessionEpoch);
         _ = Task.Run(async () =>
         {
             try
             {
                 HorizonPickEntityResult picked = await bridge.PickEntityAsync(gx, gy, gw, gh).ConfigureAwait(false);
-                Volatile.Write(ref pendingPickResult, picked);
-                wakeUi();
+                if (epoch == Volatile.Read(ref sessionEpoch))
+                {
+                    Volatile.Write(ref pendingPickResult, picked);
+                    wakeUi();
+                }
             }
             catch
             {
@@ -1464,18 +2329,64 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         });
     }
 
+    private static Quaternion ComputeLocalRotationFromWorldEuler(
+        float yawDeg,
+        float pitchDeg,
+        float rollDeg,
+        Quaternion parentWorldRot)
+    {
+        Quaternion qWorld = Quaternion.CreateFromYawPitchRoll(
+            float.DegreesToRadians(yawDeg),
+            float.DegreesToRadians(pitchDeg),
+            float.DegreesToRadians(rollDeg));
+        Quaternion normalizedParent = parentWorldRot.LengthSquared() > 1e-8f
+            ? Quaternion.Normalize(parentWorldRot)
+            : Quaternion.Identity;
+        return Quaternion.Normalize(Quaternion.Concatenate(qWorld, Quaternion.Inverse(normalizedParent)));
+    }
+
+    private static System.Text.Json.Nodes.JsonObject QuaternionToJson(Quaternion q) => new()
+    {
+        ["x"] = q.X,
+        ["y"] = q.Y,
+        ["z"] = q.Z,
+        ["w"] = q.W
+    };
+
     private void RequestApplyGizmoAsync(
         HorizonBridgeServer bridge,
-        long entityId,
-        float? wx,
-        float? wy,
-        float? rot,
-        float? sx,
-        float? sy)
+        HorizonGizmoStateResult startState,
+        GizmoDragTransformResult delta)
     {
+        int epoch = Volatile.Read(ref sessionEpoch);
+        var parentRot = new Quaternion(
+            (float)startState.ParentRotX,
+            (float)startState.ParentRotY,
+            (float)startState.ParentRotZ,
+            (float)startState.ParentRotW);
+        float? pitchVal = delta.Pitch.HasValue ? delta.Pitch.Value : (delta.Roll.HasValue ? (float)startState.Pitch : null);
+        float? rollVal = delta.Roll.HasValue ? delta.Roll.Value : (delta.Pitch.HasValue ? (float)startState.Roll : null);
+        float? yawVal = (delta.Pitch.HasValue || delta.Roll.HasValue)
+            ? (delta.Rotation ?? (float)startState.Rotation)
+            : delta.Rotation;
+
         lock (gizmoDispatchLock)
         {
-            pendingGizmoApply = (bridge, entityId, wx, wy, rot, sx, sy);
+            pendingGizmoApply = (
+                bridge,
+                startState.Id,
+                epoch,
+                delta.WorldX,
+                delta.WorldY,
+                delta.WorldZ,
+                yawVal,
+                pitchVal,
+                rollVal,
+                delta.ScaleX,
+                delta.ScaleY,
+                delta.ScaleZ,
+                startState.TransformId,
+                parentRot);
             if (gizmoApplyInFlight != 0)
                 return;
             gizmoApplyInFlight = 1;
@@ -1485,7 +2396,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         {
             while (true)
             {
-                (HorizonBridgeServer Bridge, long EntityId, float? Wx, float? Wy, float? Rot, float? Sx, float? Sy) work;
+                (HorizonBridgeServer Bridge, long EntityId, int Epoch, float? Wx, float? Wy, float? Wz, float? Yaw, float? Pitch, float? Roll, float? Sx, float? Sy, float? Sz, long TransformId, Quaternion ParentRot) work;
                 lock (gizmoDispatchLock)
                 {
                     if (pendingGizmoApply is not { } next)
@@ -1497,9 +2408,32 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                     pendingGizmoApply = null;
                 }
 
+                if (work.Epoch != Volatile.Read(ref sessionEpoch))
+                    continue;
+
                 try
                 {
-                    await work.Bridge.ApplyGizmoTransformAsync(work.EntityId, work.Wx, work.Wy, null, work.Rot, work.Sx, work.Sy, null).ConfigureAwait(false);
+                    if ((work.Pitch.HasValue || work.Roll.HasValue) && work.TransformId > 0)
+                    {
+                        Quaternion localQ = ComputeLocalRotationFromWorldEuler(
+                            work.Yaw ?? 0.0f,
+                            work.Pitch ?? 0.0f,
+                            work.Roll ?? 0.0f,
+                            work.ParentRot);
+                        await work.Bridge.SetMemberAsync(work.TransformId, null, "Rotation", QuaternionToJson(localQ)).ConfigureAwait(false);
+                    }
+                    else if (work.Wx.HasValue || work.Wy.HasValue || work.Wz.HasValue || work.Yaw.HasValue || work.Sx.HasValue || work.Sy.HasValue || work.Sz.HasValue)
+                    {
+                        await work.Bridge.ApplyGizmoTransformAsync(
+                            work.EntityId,
+                            work.Wx,
+                            work.Wy,
+                            work.Wz,
+                            work.Yaw,
+                            work.Sx,
+                            work.Sy,
+                            work.Sz).ConfigureAwait(false);
+                    }
                 }
                 catch
                 {
@@ -1673,7 +2607,12 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     }
 
     internal static string ViewportInputHintText(bool focused) =>
-        focused ? "Input captured · Shift+Esc" : "Click viewport for input · Shift+Esc";
+        ViewportInputHintText(focused, HorizonGizmoMode.Off);
+
+    internal static string ViewportInputHintText(bool focused, HorizonGizmoMode gizmoMode) =>
+        gizmoMode != HorizonGizmoMode.Off
+            ? $"Gizmo: {gizmoMode} (picking) · Click here or press Q for game input"
+            : (focused ? "Input captured · Shift+Esc" : "Click viewport for input · Shift+Esc");
 
     public void Dispose()
     {
@@ -1685,17 +2624,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
         if (externalDockHost is not null)
         {
-            for (int i = 0; i < dockWorkspace.Panes.Count; i++)
-            {
-                DockPane pane = dockWorkspace.Panes[i];
-                if (dockWorkspace.GetExternalZone(pane.Id) is { } zoneId)
-                    externalDockHost.UndockPane(zoneId, pane.Id);
-            }
+            IReadOnlyList<DockZoneHost> zones = externalDockHost.Zones;
+            for (int i = 0; i < zones.Count; i++)
+                dockWorkspace.DetachZone(zones[i]);
         }
         dockWorkspace.DragOverlayHost = null;
-        dockWorkspace.ExternalZonesProvider = null;
-        dockWorkspace.OnDockToExternalZone = null;
-        dockWorkspace.OnUndockFromExternalZone = null;
 
         host.SelectionChanged -= OnHostSelectionChanged;
         host.DebugStateChanged -= OnHostDebugStateChanged;
@@ -1738,15 +2671,20 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         private readonly List<InputEvent> flushScratch = new(32);
 
         private UIRect currentDrawRect;
+        private UIRect lastHintPillRect;
         private int textureRevision;
         private bool wasFocused;
         private bool pressedForEditorPicking;
         private bool isCrashedState;
         private bool wasCompactCrashBanner;
         private HorizonGizmoHandle draggingHandle = HorizonGizmoHandle.None;
+        private HorizonGizmoHandle hoveredHandle = HorizonGizmoHandle.None;
         private HorizonGizmoStateResult? dragStartState;
         private Vector2 dragStartUi;
         private Vector2 dragCenterUi;
+        private string? dragDeltaHudText;
+        private bool panningSceneCamera;
+        private Vector2 panLastUi;
 
         public bool IsDraggingGizmo => draggingHandle != HorizonGizmoHandle.None;
         internal StackPanel CenterStack => centerStack;
@@ -1827,7 +2765,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         protected override bool KeepsTab => true;
         protected override bool ClipsChildren => true;
 
-        protected override long PaintVersion => HashCode.Combine(textureRevision, currentDrawRect.Min, currentDrawRect.Max, IsFocused, isCrashedState, wasCompactCrashBanner, owner.host.State);
+        protected override long PaintVersion => HashCode.Combine(
+            HashCode.Combine(textureRevision, currentDrawRect.Min, currentDrawRect.Max, IsFocused, isCrashedState, wasCompactCrashBanner, owner.host.State),
+            owner.gizmoMode,
+            hoveredHandle,
+            draggingHandle);
 
         protected override void Arrange(UIRect content)
         {
@@ -2081,10 +3023,28 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                 bool isRunningOrPaused = owner.host.State is HorizonSessionState.Running or HorizonSessionState.Paused;
                 if (tex is not null && tex.Handle != 0 && !currentDrawRect.IsEmpty && !isCrashedState)
                 {
-                    list.Image(tex, currentDrawRect, Vector4.One);
+                    // Preserve texture aspect ratio whenever the live render target lags a dock/viewport resize so frames never stretch.
+                    UIRect imageRect = currentDrawRect;
+                    if (tex.Width > 0 && tex.Height > 0 && currentDrawRect.Width > 1.0f && currentDrawRect.Height > 1.0f)
+                    {
+                        float texAspect = (float)tex.Width / tex.Height;
+                        float rectAspect = currentDrawRect.Width / currentDrawRect.Height;
+                        if (MathF.Abs(texAspect - rectAspect) / MathF.Max(texAspect, rectAspect) > 0.02f)
+                        {
+                            float fitW = currentDrawRect.Width;
+                            float fitH = fitW / texAspect;
+                            if (fitH > currentDrawRect.Height)
+                            {
+                                fitH = currentDrawRect.Height;
+                                fitW = fitH * texAspect;
+                            }
+                            imageRect = UIRect.FromCenter(currentDrawRect.Center, new Vector2(fitW, fitH));
+                        }
+                    }
+                    list.Image(tex, imageRect, Vector4.One);
                     PaintGizmoOverlay(list);
                     if (IsFocused)
-                        list.Frame(currentDrawRect, 1.5f, list.Skin.AccentColor);
+                        list.Frame(imageRect, 1.5f, list.Skin.AccentColor);
                 }
                 else if (isCrashedState && !centerStack.Bounds.IsEmpty)
                 {
@@ -2103,6 +3063,8 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
                 if (isRunningOrPaused && !isCrashedState && Bounds.Width > 180.0f && Bounds.Height > 60.0f)
                     PaintInputHintPill(list);
+                else
+                    lastHintPillRect = default;
             }
             finally
             {
@@ -2114,70 +3076,275 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         {
             UIRect canvasRect = currentDrawRect.IsEmpty ? Bounds : currentDrawRect;
             if (canvasRect.Width < 160.0f || canvasRect.Height < 48.0f)
+            {
+                lastHintPillRect = default;
                 return;
+            }
 
-            string hint = ViewportInputHintText(IsFocused);
+            UISkin skin = list.Skin;
+            UISkinTokens tokens = skin.Tokens;
+            bool gizmoPicking = owner.gizmoMode != HorizonGizmoMode.Off;
+            string hint = ViewportInputHintText(IsFocused, owner.gizmoMode);
             const float textScale = 0.115f;
-            float textW = list.Skin.Font.MeasureLine(hint, textScale, UITextStyle.None, default);
+            float textW = skin.Font.MeasureLine(hint, textScale, UITextStyle.None, default);
             float pillW = MathF.Min(canvasRect.Width - 16.0f, textW + 20.0f);
             const float pillH = 22.0f;
             var center = new Vector2(canvasRect.Center.X, canvasRect.Min.Y + 12.0f + pillH * 0.5f);
             UIRect pill = UIRect.FromCenter(center, new Vector2(pillW, pillH));
-            list.RoundRect(pill, pillH * 0.5f, new Vector4(15.0f / 255.0f, 17.0f / 255.0f, 23.0f / 255.0f, 0.78f));
-            list.RoundOutline(pill, pillH * 0.5f, 1.0f, new Vector4(1.0f, 1.0f, 1.0f, 0.16f));
-            list.Text(hint, pill, Origin.Center, textScale, new Vector4(0.949f, 0.957f, 0.973f, 1.0f));
+            lastHintPillRect = pill;
+            UISurfaceRecipe overlay = tokens.ResolveSurface(UISurfaceRole.Overlay);
+            float pillRadius = tokens.IsSquare ? 0.0f : pillH * 0.5f;
+            list.RoundRect(pill, pillRadius, overlay.Fill with { W = MathF.Max(overlay.Fill.W, 0.84f) });
+            Vector4 border = gizmoPicking
+                ? skin.AccentColor with { W = 0.85f }
+                : tokens.GlassEdge;
+            list.RoundOutline(pill, pillRadius, gizmoPicking ? 1.25f : tokens.Metrics.BorderWidth, border);
+            list.Text(hint, pill, Origin.Center, textScale, tokens.ResolveInk(UIInkRole.Primary));
+        }
+
+        private readonly List<(float UiX, bool IsOrigin)> gridVerticalScratch = [];
+        private readonly List<(float UiY, bool IsOrigin)> gridHorizontalScratch = [];
+
+        public void UpdateHoveredHandle()
+        {
+            if (owner.gizmoMode == HorizonGizmoMode.Off || IsDraggingGizmo || Module is not { } mod || owner.latestGizmoState is not { Found: true } gz)
+            {
+                if (hoveredHandle != HorizonGizmoHandle.None)
+                {
+                    hoveredHandle = HorizonGizmoHandle.None;
+                    OnTextureUpdated();
+                    owner.requestRedraw();
+                }
+                return;
+            }
+
+            Vector2 localPt = mod.ToLocal(mod.Compositor.Pointer.Position);
+            UIRect rect = currentDrawRect.IsEmpty ? Bounds : currentDrawRect;
+            HorizonGizmoHandle next = HorizonGizmoHandle.None;
+            if (rect.Contains(localPt))
+            {
+                int gw = owner.host.FrameWidth > 0 ? owner.host.FrameWidth : Math.Max(1, (int)MathF.Round(rect.Width));
+                int gh = owner.host.FrameHeight > 0 ? owner.host.FrameHeight : Math.Max(1, (int)MathF.Round(rect.Height));
+                Vector2 centerUi = GameScreenToUiPoint(gz.ScreenX, gz.ScreenY, rect, gw, gh);
+                UIRect? rectUi = owner.gizmoMode == HorizonGizmoMode.Rect ? ComputeEntityRectUi(gz, centerUi, rect, gw, gh) : null;
+                var (axUi, ayUi, azUi) = ComputeGizmoUiAxes(gz, rect, gw, gh);
+                next = HitTestGizmoHandle(localPt, centerUi, owner.gizmoMode, gz.Is3D, axUi, ayUi, azUi, rectUi: rectUi);
+            }
+
+            if (next != hoveredHandle)
+            {
+                hoveredHandle = next;
+                OnTextureUpdated();
+                owner.requestRedraw();
+            }
+        }
+
+        private static void DrawAxisSegment(UIDrawList list, Vector2 start, Vector2 dir, float length, float thickness, Vector4 color)
+        {
+            int steps = Math.Max(4, (int)MathF.Ceiling(length / 3.0f));
+            for (int i = 0; i < steps; i++)
+            {
+                float t = (i + 0.5f) / steps;
+                Vector2 pt = start + dir * (t * length);
+                list.Rect(UIRect.FromCenter(pt, new Vector2(thickness, thickness)), color);
+            }
+        }
+
+        private static void DrawAxisArrow(UIDrawList list, Vector2 center, Vector2 dir, float armLength, Vector4 color)
+        {
+            float shaftEnd = armLength - 8.0f;
+            DrawAxisSegment(list, center, dir, shaftEnd, 3.0f, color);
+            for (int step = 0; step < 6; step++)
+            {
+                float t = step / 5.0f;
+                float size = 9.0f * (1.0f - t) + 2.0f;
+                Vector2 tipPt = center + dir * (shaftEnd + step * 1.8f);
+                list.Rect(UIRect.FromCenter(tipPt, new Vector2(size, size)), color);
+            }
         }
 
         private void PaintGizmoOverlay(UIDrawList list)
         {
-            if (owner.gizmoMode == HorizonGizmoMode.Off || owner.latestGizmoState is not { Found: true } gz)
+            if (owner.gizmoMode == HorizonGizmoMode.Off)
                 return;
 
             int gw = owner.host.FrameWidth > 0 ? owner.host.FrameWidth : Math.Max(1, (int)MathF.Round(currentDrawRect.Width));
             int gh = owner.host.FrameHeight > 0 ? owner.host.FrameHeight : Math.Max(1, (int)MathF.Round(currentDrawRect.Height));
+
+            // World-aligned 2D editor grid overlay when Grid & Snap is active
+            if (owner.gridSnapEnabled && currentDrawRect.Width > 32.0f && currentDrawRect.Height > 32.0f)
+            {
+                double refWX = 0.0, refWY = 0.0;
+                double refSX = gw * 0.5, refSY = gh * 0.5;
+                double uppX = owner.sceneCameraActive && owner.sceneCameraZoom > 1e-4 ? owner.sceneCameraZoom : 1.0;
+                double uppY = uppX;
+                if (owner.latestGizmoState is { Found: true, Is3D: false } gridGz)
+                {
+                    refWX = gridGz.WorldX;
+                    refWY = gridGz.WorldY;
+                    refSX = gridGz.ScreenX;
+                    refSY = gridGz.ScreenY;
+                    uppX = gridGz.UnitsPerPixelX;
+                    uppY = gridGz.UnitsPerPixelY;
+                }
+                else if (owner.sceneCameraActive)
+                {
+                    refWX = owner.sceneCameraWorldX;
+                    refWY = owner.sceneCameraWorldY;
+                }
+
+                ComputeWorldAlignedGridLines(
+                    currentDrawRect, gw, gh, owner.gridSize,
+                    refWX, refWY, refSX, refSY, uppX, uppY,
+                    gridVerticalScratch, gridHorizontalScratch);
+
+                Vector4 minorCol = list.Skin.Tokens.ResolveInk(UIInkRole.Muted) with { W = 0.14f };
+                Vector4 originCol = list.Skin.Tokens.ResolveInk(UIInkRole.Secondary) with { W = 0.30f };
+                for (int i = 0; i < gridVerticalScratch.Count; i++)
+                {
+                    (float gx, bool isOrigin) = gridVerticalScratch[i];
+                    list.Rect(new UIRect(new Vector2(gx, currentDrawRect.Min.Y), new Vector2(gx + (isOrigin ? 1.5f : 1.0f), currentDrawRect.Max.Y)), isOrigin ? originCol : minorCol);
+                }
+                for (int i = 0; i < gridHorizontalScratch.Count; i++)
+                {
+                    (float gy, bool isOrigin) = gridHorizontalScratch[i];
+                    list.Rect(new UIRect(new Vector2(currentDrawRect.Min.X, gy), new Vector2(currentDrawRect.Max.X, gy + (isOrigin ? 1.5f : 1.0f))), isOrigin ? originCol : minorCol);
+                }
+            }
+
+            if (owner.latestGizmoState is not { Found: true } gz)
+                return;
+
             Vector2 c = GameScreenToUiPoint(gz.ScreenX, gz.ScreenY, currentDrawRect, gw, gh);
             if (!currentDrawRect.Contains(c))
                 return;
 
-            var colorX = new Vector4(0.95f, 0.28f, 0.28f, 0.95f);
-            var colorY = new Vector4(0.32f, 0.90f, 0.38f, 0.95f);
-            var colorRing = new Vector4(0.35f, 0.72f, 1.0f, 0.92f);
-            var colorCenter = new Vector4(1.0f, 0.88f, 0.25f, 0.95f);
+            var colorX = hoveredHandle is HorizonGizmoHandle.AxisX or HorizonGizmoHandle.ScaleX or HorizonGizmoHandle.RotatePitch
+                || draggingHandle is HorizonGizmoHandle.AxisX or HorizonGizmoHandle.ScaleX or HorizonGizmoHandle.RotatePitch
+                ? new Vector4(1.0f, 0.56f, 0.56f, 1.0f) : new Vector4(0.95f, 0.28f, 0.28f, 0.95f);
+            var colorY = hoveredHandle is HorizonGizmoHandle.AxisY or HorizonGizmoHandle.ScaleY
+                || draggingHandle is HorizonGizmoHandle.AxisY or HorizonGizmoHandle.ScaleY
+                ? new Vector4(0.55f, 1.0f, 0.60f, 1.0f) : new Vector4(0.32f, 0.90f, 0.38f, 0.95f);
+            var colorZ = hoveredHandle is HorizonGizmoHandle.AxisZ or HorizonGizmoHandle.ScaleZ or HorizonGizmoHandle.RotateRoll
+                || draggingHandle is HorizonGizmoHandle.AxisZ or HorizonGizmoHandle.ScaleZ or HorizonGizmoHandle.RotateRoll
+                ? new Vector4(0.56f, 0.78f, 1.0f, 1.0f) : new Vector4(0.26f, 0.54f, 0.96f, 0.95f);
+            var colorRing = hoveredHandle == HorizonGizmoHandle.RotateRing || draggingHandle == HorizonGizmoHandle.RotateRing
+                ? new Vector4(0.62f, 0.92f, 1.0f, 1.0f) : new Vector4(0.35f, 0.72f, 1.0f, 0.92f);
+            var colorCenter = hoveredHandle is HorizonGizmoHandle.Center or HorizonGizmoHandle.ScaleUniform || draggingHandle is HorizonGizmoHandle.Center or HorizonGizmoHandle.ScaleUniform
+                ? new Vector4(1.0f, 0.96f, 0.55f, 1.0f) : new Vector4(1.0f, 0.88f, 0.25f, 0.95f);
+
+            if (owner.gizmoMode == HorizonGizmoMode.Rect)
+            {
+                UIRect r = ComputeEntityRectUi(gz, c, currentDrawRect, gw, gh);
+                Vector4 accent = list.Skin.AccentColor;
+                list.Frame(r, 1.5f, accent);
+                (HorizonGizmoHandle Handle, Vector2 Pt)[] pts =
+                [
+                    (HorizonGizmoHandle.RectNW, new Vector2(r.Min.X, r.Max.Y)),
+                    (HorizonGizmoHandle.RectNE, new Vector2(r.Max.X, r.Max.Y)),
+                    (HorizonGizmoHandle.RectSW, new Vector2(r.Min.X, r.Min.Y)),
+                    (HorizonGizmoHandle.RectSE, new Vector2(r.Max.X, r.Min.Y)),
+                    (HorizonGizmoHandle.RectN, new Vector2(r.Center.X, r.Max.Y)),
+                    (HorizonGizmoHandle.RectS, new Vector2(r.Center.X, r.Min.Y)),
+                    (HorizonGizmoHandle.RectW, new Vector2(r.Min.X, r.Center.Y)),
+                    (HorizonGizmoHandle.RectE, new Vector2(r.Max.X, r.Center.Y))
+                ];
+                for (int i = 0; i < pts.Length; i++)
+                {
+                    bool active = draggingHandle == pts[i].Handle || hoveredHandle == pts[i].Handle;
+                    float sz = active ? 10.0f : 8.0f;
+                    UIRect box = UIRect.FromCenter(pts[i].Pt, new Vector2(sz, sz));
+                    list.Rect(box, active ? accent : new Vector4(0.96f, 0.97f, 0.99f, 1.0f));
+                    list.Frame(box, 1.25f, accent);
+                }
+                PaintDeltaHudPill(list, new Vector2(r.Center.X, r.Max.Y + 18.0f));
+                return;
+            }
 
             if (owner.gizmoMode == HorizonGizmoMode.Rotate)
             {
                 const float r = 44.0f;
-                list.RoundOutline(UIRect.FromCenter(c, new Vector2(r * 2.0f, r * 2.0f)), r, 2.5f, colorRing);
+                if (gz.Is3D)
+                {
+                    float rPitch = r * 0.68f;
+                    float rRoll = r * 1.32f;
+                    list.RoundOutline(UIRect.FromCenter(c, new Vector2(rPitch * 2.0f, rPitch * 2.0f)), rPitch, 2.2f, colorX);
+                    list.RoundOutline(UIRect.FromCenter(c, new Vector2(r * 2.0f, r * 2.0f)), r, 2.5f, colorRing);
+                    list.RoundOutline(UIRect.FromCenter(c, new Vector2(rRoll * 2.0f, rRoll * 2.0f)), rRoll, 2.2f, colorZ);
+                    PaintDeltaHudPill(list, new Vector2(c.X, c.Y + rRoll + 18.0f));
+                }
+                else
+                {
+                    list.RoundOutline(UIRect.FromCenter(c, new Vector2(r * 2.0f, r * 2.0f)), r, 2.5f, colorRing);
+                    PaintDeltaHudPill(list, new Vector2(c.X, c.Y + r + 18.0f));
+                }
                 return;
             }
 
             const float arm = 56.0f;
+            var (axUi, ayUi, azUi) = ComputeGizmoUiAxes(gz, currentDrawRect, gw, gh);
             if (owner.gizmoMode == HorizonGizmoMode.Move)
             {
-                const float shaftEnd = arm - 8.0f;
-                list.Rect(new UIRect(new Vector2(c.X, c.Y - 1.5f), new Vector2(c.X + shaftEnd, c.Y + 1.5f)), colorX);
-                list.Rect(new UIRect(new Vector2(c.X - 1.5f, c.Y), new Vector2(c.X + 1.5f, c.Y + shaftEnd)), colorY);
-
-                // Stepped arrowheads along +X and +Y so Move axes are unmistakably distinct from Scale end-caps.
-                for (int step = 0; step < 6; step++)
+                if (gz.Is3D)
                 {
-                    float t = step / 5.0f;
-                    float half = 5.5f * (1.0f - t) + 0.75f;
-                    float x0 = c.X + shaftEnd + step * 2.0f;
-                    list.Rect(new UIRect(new Vector2(x0, c.Y - half), new Vector2(x0 + 2.2f, c.Y + half)), colorX);
+                    DrawAxisArrow(list, c, axUi, arm, colorX);
+                    DrawAxisArrow(list, c, ayUi, arm, colorY);
+                    DrawAxisArrow(list, c, azUi, arm, colorZ);
+                }
+                else
+                {
+                    const float shaftEnd = arm - 8.0f;
+                    list.Rect(new UIRect(new Vector2(c.X, c.Y - 1.5f), new Vector2(c.X + shaftEnd, c.Y + 1.5f)), colorX);
+                    list.Rect(new UIRect(new Vector2(c.X - 1.5f, c.Y), new Vector2(c.X + 1.5f, c.Y + shaftEnd)), colorY);
 
-                    float y0 = c.Y + shaftEnd + step * 2.0f;
-                    list.Rect(new UIRect(new Vector2(c.X - half, y0), new Vector2(c.X + half, y0 + 2.2f)), colorY);
+                    // Stepped arrowheads along +X and +Y so Move axes are unmistakably distinct from Scale end-caps.
+                    for (int step = 0; step < 6; step++)
+                    {
+                        float t = step / 5.0f;
+                        float half = 5.5f * (1.0f - t) + 0.75f;
+                        float x0 = c.X + shaftEnd + step * 2.0f;
+                        list.Rect(new UIRect(new Vector2(x0, c.Y - half), new Vector2(x0 + 2.2f, c.Y + half)), colorX);
+
+                        float y0 = c.Y + shaftEnd + step * 2.0f;
+                        list.Rect(new UIRect(new Vector2(c.X - half, y0), new Vector2(c.X + half, y0 + 2.2f)), colorY);
+                    }
                 }
             }
             else
             {
-                list.Rect(new UIRect(new Vector2(c.X, c.Y - 1.5f), new Vector2(c.X + arm, c.Y + 1.5f)), colorX);
-                list.Rect(new UIRect(new Vector2(c.X - 1.5f, c.Y), new Vector2(c.X + 1.5f, c.Y + arm)), colorY);
-                list.Rect(UIRect.FromCenter(new Vector2(c.X + arm, c.Y), new Vector2(10.0f, 10.0f)), colorX);
-                list.Rect(UIRect.FromCenter(new Vector2(c.X, c.Y + arm), new Vector2(10.0f, 10.0f)), colorY);
+                if (gz.Is3D)
+                {
+                    DrawAxisSegment(list, c, axUi, arm, 3.0f, colorX);
+                    DrawAxisSegment(list, c, ayUi, arm, 3.0f, colorY);
+                    DrawAxisSegment(list, c, azUi, arm, 3.0f, colorZ);
+                    list.Rect(UIRect.FromCenter(c + axUi * arm, new Vector2(10.0f, 10.0f)), colorX);
+                    list.Rect(UIRect.FromCenter(c + ayUi * arm, new Vector2(10.0f, 10.0f)), colorY);
+                    list.Rect(UIRect.FromCenter(c + azUi * arm, new Vector2(10.0f, 10.0f)), colorZ);
+                }
+                else
+                {
+                    list.Rect(new UIRect(new Vector2(c.X, c.Y - 1.5f), new Vector2(c.X + arm, c.Y + 1.5f)), colorX);
+                    list.Rect(new UIRect(new Vector2(c.X - 1.5f, c.Y), new Vector2(c.X + 1.5f, c.Y + arm)), colorY);
+                    list.Rect(UIRect.FromCenter(new Vector2(c.X + arm, c.Y), new Vector2(10.0f, 10.0f)), colorX);
+                    list.Rect(UIRect.FromCenter(new Vector2(c.X, c.Y + arm), new Vector2(10.0f, 10.0f)), colorY);
+                }
             }
             list.Rect(UIRect.FromCenter(c, new Vector2(10.0f, 10.0f)), colorCenter);
+            PaintDeltaHudPill(list, new Vector2(c.X, c.Y + arm + 18.0f));
+        }
+
+        private void PaintDeltaHudPill(UIDrawList list, Vector2 anchor)
+        {
+            if (string.IsNullOrEmpty(dragDeltaHudText))
+                return;
+
+            const float textScale = 0.115f;
+            float w = list.Skin.Font.MeasureLine(dragDeltaHudText, textScale, UITextStyle.None, default) + 14.0f;
+            UIRect pill = UIRect.FromCenter(anchor, new Vector2(w, 20.0f));
+            var surf = list.Skin.Tokens.ResolveSurface(UISurfaceRole.Raised);
+            list.RoundRect(pill, 4.0f, surf.Fill with { W = 0.94f });
+            list.RoundOutline(pill, 4.0f, 1.0f, list.Skin.AccentColor);
+            list.Text(dragDeltaHudText, pill, Origin.Center, textScale, list.Skin.Tokens.ResolveInk(UIInkRole.Primary));
         }
 
         protected override void OnPointerDown(Vector2 point)
@@ -2186,8 +3353,26 @@ internal sealed class HorizonViewportView : Panel, IDisposable
             int gw = owner.host.FrameWidth > 0 ? owner.host.FrameWidth : Math.Max(1, (int)MathF.Round(rect.Width));
             int gh = owner.host.FrameHeight > 0 ? owner.host.FrameHeight : Math.Max(1, (int)MathF.Round(rect.Height));
 
+            // Space+Left drag pans the detached 2D Scene Camera when Scene View is active
+            if (owner.sceneCameraActive && GameEngine.Instance?.Input.Keyboard.IsDown(InputKey.Space) == true)
+            {
+                panningSceneCamera = true;
+                panLastUi = point;
+                return;
+            }
+
             if (owner.gizmoMode != HorizonGizmoMode.Off)
             {
+                if (!lastHintPillRect.IsEmpty && lastHintPillRect.Contains(point))
+                {
+                    pressedForEditorPicking = true;
+                    owner.SetGizmoMode(HorizonGizmoMode.Off);
+                    Focus();
+                    owner.host.SetViewportFocus(true);
+                    owner.RefreshChrome();
+                    return;
+                }
+
                 if (IsFocused)
                 {
                     Unfocus();
@@ -2199,13 +3384,16 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                 if (owner.latestGizmoState is { Found: true } gz && owner.host.Bridge is { IsConnected: true })
                 {
                     Vector2 centerUi = GameScreenToUiPoint(gz.ScreenX, gz.ScreenY, rect, gw, gh);
-                    HorizonGizmoHandle hit = HitTestGizmoHandle(point, centerUi, owner.gizmoMode);
+                    UIRect? rectUi = owner.gizmoMode == HorizonGizmoMode.Rect ? ComputeEntityRectUi(gz, centerUi, rect, gw, gh) : null;
+                    var (axUi, ayUi, azUi) = ComputeGizmoUiAxes(gz, rect, gw, gh);
+                    HorizonGizmoHandle hit = HitTestGizmoHandle(point, centerUi, owner.gizmoMode, gz.Is3D, axUi, ayUi, azUi, rectUi: rectUi);
                     if (hit != HorizonGizmoHandle.None)
                     {
                         draggingHandle = hit;
                         dragStartState = gz;
                         dragStartUi = point;
                         dragCenterUi = centerUi;
+                        dragDeltaHudText = null;
                         return;
                     }
                 }
@@ -2235,22 +3423,59 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                     Timestamp = Stopwatch.GetTimestamp(),
                     PointerKind = PointerKind.Mouse,
                     Button = InputMouseButton.Left,
-                    Position = gamePos
+                    Position = gamePos,
+                    Modifiers = CurrentKeyModifiers(),
+                    HasModifierSnapshot = true
                 });
             }
         }
 
         protected override void OnPointerDrag(Vector2 point)
         {
+            if (panningSceneCamera)
+            {
+                UIRect rect = currentDrawRect.IsEmpty ? Bounds : currentDrawRect;
+                int gw = owner.host.FrameWidth > 0 ? owner.host.FrameWidth : Math.Max(1, (int)MathF.Round(rect.Width));
+                int gh = owner.host.FrameHeight > 0 ? owner.host.FrameHeight : Math.Max(1, (int)MathF.Round(rect.Height));
+                double uppX = owner.latestGizmoState?.UnitsPerPixelX is > 0.0 and var ux ? ux : owner.sceneCameraZoom;
+                double uppY = owner.latestGizmoState?.UnitsPerPixelY is > 0.0 and var uy ? uy : owner.sceneCameraZoom;
+                float scaleX = rect.Width > 0 ? gw / rect.Width : 1.0f;
+                float scaleY = rect.Height > 0 ? gh / rect.Height : 1.0f;
+                double dxWorld = -(point.X - panLastUi.X) * scaleX * uppX;
+                double dyWorld = -(point.Y - panLastUi.Y) * scaleY * uppY;
+                panLastUi = point;
+                if (Math.Abs(dxWorld) > 1e-4 || Math.Abs(dyWorld) > 1e-4)
+                    owner.PanSceneCameraByWorld(dxWorld, dyWorld);
+                return;
+            }
+
             if (draggingHandle != HorizonGizmoHandle.None && dragStartState is { Found: true } startState
                 && owner.host.Bridge is { IsConnected: true } bridge)
             {
                 UIRect rect = currentDrawRect.IsEmpty ? Bounds : currentDrawRect;
                 int gw = owner.host.FrameWidth > 0 ? owner.host.FrameWidth : Math.Max(1, (int)MathF.Round(rect.Width));
                 int gh = owner.host.FrameHeight > 0 ? owner.host.FrameHeight : Math.Max(1, (int)MathF.Round(rect.Height));
-                var (wx, wy, rot, sx, sy) = ComputeGizmoDragTransform(
-                    draggingHandle, startState, dragStartUi, point, dragCenterUi, rect, gw, gh);
-                owner.RequestApplyGizmoAsync(bridge, startState.Id, wx, wy, rot, sx, sy);
+                GizmoDragTransformResult delta = ComputeGizmoDragTransform3D(
+                    draggingHandle, startState, dragStartUi, point, dragCenterUi, rect, gw, gh,
+                    gridSnap: owner.gridSnapEnabled ? owner.gridSize : 0.0f,
+                    angleSnap: owner.gridSnapEnabled ? owner.angleSnapDegrees : 0.0f);
+
+                dragDeltaHudText = delta.Pitch.HasValue
+                    ? $"Pitch: {delta.Pitch.Value:0.#} deg"
+                    : delta.Roll.HasValue
+                        ? $"Roll: {delta.Roll.Value:0.#} deg"
+                        : delta.Rotation.HasValue
+                            ? $"Rot: {delta.Rotation.Value:0.#} deg"
+                            : (delta.ScaleX.HasValue || delta.ScaleY.HasValue || delta.ScaleZ.HasValue)
+                                ? (startState.Is3D
+                                    ? $"Scale: {(delta.ScaleX ?? (float)startState.ScaleX):0.##}, {(delta.ScaleY ?? (float)startState.ScaleY):0.##}, {(delta.ScaleZ ?? (float)startState.ScaleZ):0.##}"
+                                    : $"Size: {(delta.ScaleX ?? (float)startState.ScaleX):0.#} x {(delta.ScaleY ?? (float)startState.ScaleY):0.#}")
+                                : (startState.Is3D || delta.WorldZ.HasValue
+                                    ? $"Pos: {(delta.WorldX ?? (float)startState.WorldX):0.##}, {(delta.WorldY ?? (float)startState.WorldY):0.##}, {(delta.WorldZ ?? (float)startState.WorldZ):0.##}"
+                                    : $"Pos: {(delta.WorldX ?? (float)startState.WorldX):0.#}, {(delta.WorldY ?? (float)startState.WorldY):0.#}");
+
+                owner.RequestApplyGizmoAsync(bridge, startState, delta);
+                owner.requestRedraw();
                 return;
             }
 
@@ -2264,19 +3489,100 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                     Kind = InputEventKind.PointerMove,
                     Timestamp = Stopwatch.GetTimestamp(),
                     PointerKind = PointerKind.Mouse,
-                    Position = gamePos
+                    Position = gamePos,
+                    Modifiers = CurrentKeyModifiers(),
+                    HasModifierSnapshot = true
                 });
             }
         }
 
         protected override void OnPointerUp(Vector2 point)
         {
+            if (panningSceneCamera)
+            {
+                panningSceneCamera = false;
+                return;
+            }
+
             if (draggingHandle != HorizonGizmoHandle.None)
             {
+                if (dragStartState is { Found: true } startState && owner.host.Bridge is { IsConnected: true } bridge)
+                {
+                    UIRect rect = currentDrawRect.IsEmpty ? Bounds : currentDrawRect;
+                    int gw = owner.host.FrameWidth > 0 ? owner.host.FrameWidth : Math.Max(1, (int)MathF.Round(rect.Width));
+                    int gh = owner.host.FrameHeight > 0 ? owner.host.FrameHeight : Math.Max(1, (int)MathF.Round(rect.Height));
+                    GizmoDragTransformResult delta = ComputeGizmoDragTransform3D(
+                        draggingHandle, startState, dragStartUi, point, dragCenterUi, rect, gw, gh,
+                        gridSnap: owner.gridSnapEnabled ? owner.gridSize : 0.0f,
+                        angleSnap: owner.gridSnapEnabled ? owner.angleSnapDegrees : 0.0f);
+                    long entityId = startState.Id;
+                    owner.MarkSceneDirty();
+
+                    if ((delta.Pitch.HasValue || delta.Roll.HasValue) && startState.TransformId > 0)
+                    {
+                        long transformId = startState.TransformId;
+                        var parentRot = new Quaternion(
+                            (float)startState.ParentRotX,
+                            (float)startState.ParentRotY,
+                            (float)startState.ParentRotZ,
+                            (float)startState.ParentRotW);
+                        Quaternion oldLocalQ = ComputeLocalRotationFromWorldEuler(
+                            (float)startState.Rotation,
+                            (float)startState.Pitch,
+                            (float)startState.Roll,
+                            parentRot);
+                        Quaternion newLocalQ = ComputeLocalRotationFromWorldEuler(
+                            delta.Rotation ?? (float)startState.Rotation,
+                            delta.Pitch ?? (float)startState.Pitch,
+                            delta.Roll ?? (float)startState.Roll,
+                            parentRot);
+                        owner.undoStack.Push(
+                            $"Transform {draggingHandle}",
+                            async () =>
+                            {
+                                long resolved = owner.undoStack.ResolveId(transformId);
+                                await bridge.SetMemberAsync(resolved, null, "Rotation", QuaternionToJson(oldLocalQ)).ConfigureAwait(false);
+                                owner.EnqueueUi(() => owner.gizmoPollTimer = 0.0f);
+                            },
+                            async () =>
+                            {
+                                long resolved = owner.undoStack.ResolveId(transformId);
+                                await bridge.SetMemberAsync(resolved, null, "Rotation", QuaternionToJson(newLocalQ)).ConfigureAwait(false);
+                                owner.EnqueueUi(() => owner.gizmoPollTimer = 0.0f);
+                            });
+                    }
+                    else
+                    {
+                        float? oldX = delta.WorldX.HasValue ? (float)startState.WorldX : null;
+                        float? oldY = delta.WorldY.HasValue ? (float)startState.WorldY : null;
+                        float? oldZ = delta.WorldZ.HasValue ? (float)startState.WorldZ : null;
+                        float? oldRot = delta.Rotation.HasValue ? (float)startState.Rotation : null;
+                        float? oldSx = delta.ScaleX.HasValue ? (float)startState.ScaleX : null;
+                        float? oldSy = delta.ScaleY.HasValue ? (float)startState.ScaleY : null;
+                        float? oldSz = delta.ScaleZ.HasValue ? (float)startState.ScaleZ : null;
+                        owner.undoStack.Push(
+                            $"Transform {draggingHandle}",
+                            async () =>
+                            {
+                                long resolved = owner.undoStack.ResolveId(entityId);
+                                await bridge.ApplyGizmoTransformAsync(resolved, oldX, oldY, oldZ, oldRot, oldSx, oldSy, oldSz).ConfigureAwait(false);
+                                owner.EnqueueUi(() => owner.gizmoPollTimer = 0.0f);
+                            },
+                            async () =>
+                            {
+                                long resolved = owner.undoStack.ResolveId(entityId);
+                                await bridge.ApplyGizmoTransformAsync(resolved, delta.WorldX, delta.WorldY, delta.WorldZ, delta.Rotation, delta.ScaleX, delta.ScaleY, delta.ScaleZ).ConfigureAwait(false);
+                                owner.EnqueueUi(() => owner.gizmoPollTimer = 0.0f);
+                            });
+                    }
+                }
+
                 draggingHandle = HorizonGizmoHandle.None;
                 dragStartState = null;
+                dragDeltaHudText = null;
                 pressedForEditorPicking = false;
                 owner.gizmoPollTimer = 0.0f;
+                owner.requestRedraw();
                 return;
             }
 
@@ -2294,13 +3600,34 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                     Timestamp = Stopwatch.GetTimestamp(),
                     PointerKind = PointerKind.Mouse,
                     Button = InputMouseButton.Left,
-                    Position = gamePos
+                    Position = gamePos,
+                    Modifiers = CurrentKeyModifiers(),
+                    HasModifierSnapshot = true
                 });
             }
         }
 
+        private static InputKeyModifiers CurrentKeyModifiers()
+        {
+            if (GameEngine.Instance?.Input.Keyboard is not { } kb)
+                return InputKeyModifiers.None;
+
+            InputKeyModifiers mods = InputKeyModifiers.None;
+            if (kb.Shift) mods |= InputKeyModifiers.Shift;
+            if (kb.Control) mods |= InputKeyModifiers.Control;
+            if (kb.Alt) mods |= InputKeyModifiers.Alt;
+            if (kb.IsDown(InputKey.SuperLeft) || kb.IsDown(InputKey.SuperRight)) mods |= InputKeyModifiers.Super;
+            return mods;
+        }
+
         protected override bool OnScroll(float delta)
         {
+            if (owner.sceneCameraActive)
+            {
+                owner.ZoomSceneCamera(delta > 0.0f ? 0.88 : 1.14);
+                return true;
+            }
+
             owner.host.ForwardInput(new InputEvent
             {
                 Kind = InputEventKind.Scroll,
@@ -2340,22 +3667,53 @@ internal sealed class HorizonViewportView : Panel, IDisposable
                 case InputEventKind.KeyUp:
                     if (ev.Key == InputKey.Escape && (ev.Modifiers & InputKeyModifiers.Shift) != 0)
                     {
-                        rawQueue.Enqueue(ev);
+                        if (IsFocused)
+                            rawQueue.Enqueue(ev);
                         return;
                     }
-                    if (owner.gizmoMode != HorizonGizmoMode.Off
-                        && ev.Key is InputKey.Q or InputKey.W or InputKey.E or InputKey.R
-                        && (ev.Modifiers & (InputKeyModifiers.Control | InputKeyModifiers.Alt | InputKeyModifiers.Super)) == 0)
+                    if (!IsFocused && owner.CanHandleEditorShortcut())
                     {
-                        return;
+                        if (owner.gizmoMode != HorizonGizmoMode.Off
+                            && ev.Key is InputKey.Q or InputKey.W or InputKey.E or InputKey.R or InputKey.T or InputKey.F
+                            && (ev.Modifiers & (InputKeyModifiers.Control | InputKeyModifiers.Alt | InputKeyModifiers.Super)) == 0)
+                        {
+                            if (ev.Kind == InputEventKind.KeyDown)
+                            {
+                                if (ev.Key == InputKey.Q)
+                                {
+                                    owner.EnqueueUi(() =>
+                                    {
+                                        owner.SetGizmoMode(HorizonGizmoMode.Off);
+                                        Focus();
+                                        owner.host.SetViewportFocus(true);
+                                        owner.RefreshChrome();
+                                    });
+                                }
+                                else if (ev.Key == InputKey.W) owner.EnqueueUi(() => owner.SetGizmoMode(HorizonGizmoMode.Move));
+                                else if (ev.Key == InputKey.E) owner.EnqueueUi(() => owner.SetGizmoMode(HorizonGizmoMode.Rotate));
+                                else if (ev.Key == InputKey.R) owner.EnqueueUi(() => owner.SetGizmoMode(HorizonGizmoMode.Scale));
+                                else if (ev.Key == InputKey.T) owner.EnqueueUi(() => owner.SetGizmoMode(HorizonGizmoMode.Rect));
+                                else if (ev.Key == InputKey.F) owner.EnqueueUi(() => owner.FrameSelectedEntity());
+                            }
+                            return;
+                        }
+                        if (ev.Kind == InputEventKind.KeyDown)
+                        {
+                            bool ctrl = (ev.Modifiers & (InputKeyModifiers.Control | InputKeyModifiers.Super)) != 0;
+                            if (ctrl && ev.Key == InputKey.Z && owner.undoStack.CanUndo) { _ = owner.undoStack.UndoAsync(); return; }
+                            if (ctrl && ev.Key == InputKey.Y && owner.undoStack.CanRedo) { _ = owner.undoStack.RedoAsync(); return; }
+                            if (ctrl && ev.Key == InputKey.D && owner.hierarchyPanel.Visible) { owner.EnqueueUi(() => owner.hierarchyPanel.DuplicateSelected()); return; }
+                            if (!ctrl && ev.Key == InputKey.F2 && owner.hierarchyPanel.Visible) { owner.EnqueueUi(() => owner.hierarchyPanel.BeginRenameSelected()); return; }
+                            if (!ctrl && ev.Key == InputKey.Delete && owner.hierarchyPanel.Visible) { owner.EnqueueUi(() => owner.hierarchyPanel.DeleteSelected()); return; }
+                        }
                     }
-                    if (IsFocused)
+                    if (IsFocused && !IsTextEditingControl(Module?.Compositor.Focus))
                         rawQueue.Enqueue(ev);
                     break;
 
                 case InputEventKind.Text:
                 case InputEventKind.Composition:
-                    if (IsFocused)
+                    if (IsFocused && !IsTextEditingControl(Module?.Compositor.Focus))
                         rawQueue.Enqueue(ev);
                     break;
 
@@ -2453,17 +3811,85 @@ internal sealed class HorizonViewportView : Panel, IDisposable
     /// <summary>Optional callback to display overlay status/errors via Hex notices.</summary>
     public Action<HorizonDebugOverlayResult>? OverlayUpdated { get; set; }
 
+    internal static bool IsTextEditingControl(UIComponent? component) =>
+        component is TextBox or CodeEditor || component?.TextContext is not null;
+
+    internal static bool IsDescendantOrSelf(UIComponent? component, UIComponent? ancestor)
+    {
+        for (UIComponent? at = component; at is not null; at = at.Parent)
+        {
+            if (ReferenceEquals(at, ancestor))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool ShouldHandleEditorShortcut(
+        UIComponent? focused,
+        bool keysToPopup,
+        bool hasModalDialog,
+        bool isSurfaceFocused,
+        bool isFocusInHorizonViewportOrHierarchy,
+        bool isPointerOverHorizonViewportOrHierarchy)
+    {
+        if (keysToPopup || hasModalDialog || isSurfaceFocused)
+            return false;
+
+        if (IsTextEditingControl(focused))
+            return false;
+
+        if (focused is not null)
+            return isFocusInHorizonViewportOrHierarchy;
+
+        return isPointerOverHorizonViewportOrHierarchy;
+    }
+
+    internal bool CanHandleEditorShortcut()
+    {
+        if (Module?.Compositor is not { } comp)
+            return false;
+
+        UIComponent? focused = comp.Focus;
+        bool focusInScope = IsDescendantOrSelf(focused, surface)
+            || IsDescendantOrSelf(focused, hierarchyPanel)
+            || IsDescendantOrSelf(focused, toolbar);
+        bool pointerOverScope = IsPointerOverComponent(surface)
+            || IsPointerOverComponent(hierarchyPanel)
+            || IsPointerOverComponent(toolbar);
+
+        return ShouldHandleEditorShortcut(
+            focused,
+            comp.KeysToPopup,
+            Module.Dialog is not null,
+            surface.IsFocused,
+            focusInScope,
+            pointerOverScope);
+    }
+
+    private static bool IsPointerOverComponent(UIComponent component)
+    {
+        if (!component.IsShownInHierarchy || component.Module is not { } mod)
+            return false;
+        Vector2 local = mod.ToLocal(mod.Compositor.Pointer.Position);
+        return component.Bounds.Contains(local);
+    }
+
     private void ToggleOverlay(string overlay)
     {
+        int epoch = Volatile.Read(ref sessionEpoch);
         _ = Task.Run(async () =>
         {
             try
             {
                 HorizonDebugOverlayResult res = await host.SetDebugOverlayAsync(overlay).ConfigureAwait(false);
-                OverlayUpdated?.Invoke(res);
-                chromeNeedsRefresh = true;
-                wakeUi();
-                requestRedraw();
+                EnqueueUi(() =>
+                {
+                    if (epoch != Volatile.Read(ref sessionEpoch))
+                        return;
+                    OverlayUpdated?.Invoke(res);
+                    chromeNeedsRefresh = true;
+                    requestRedraw();
+                });
             }
             catch
             {
@@ -2482,7 +3908,7 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         {
             float cx = Bounds.Center.X;
             list.Rect(new UIRect(new Vector2(cx - 0.5f, Bounds.Min.Y + 3.0f), new Vector2(cx + 0.5f, Bounds.Max.Y - 3.0f)),
-                DividerLineColor(list.Skin));
+                list.Skin.Tokens.ResolveSeparator());
         }
     }
 
@@ -2492,6 +3918,11 @@ internal sealed class HorizonViewportView : Panel, IDisposable
         private Func<float, Func<string, float>, string>? statusFormatter;
         private UIComponent[] secondaryControls = [];
         private UISkin? cachedSkin;
+
+        public ViewportToolbar()
+        {
+            SurfaceRole = UISurfaceRole.PaneHeader;
+        }
 
         public void Configure(
             Label statusLabel,
@@ -2593,8 +4024,9 @@ internal sealed class HorizonViewportView : Panel, IDisposable
 
         protected override void Paint(UIDrawList list)
         {
-            list.Rect(Bounds, PanelFillColor(list.Skin));
-            list.Rect(new UIRect(Bounds.Min, new Vector2(Bounds.Max.X, Bounds.Min.Y + 1.0f)), DividerLineColor(list.Skin));
+            UISurfaceContext host = ResolveSurfaceContext(list.Skin);
+            list.Surface(Bounds, UISurfaceRole.PaneHeader, in host);
+            list.Rect(new UIRect(Bounds.Min, new Vector2(Bounds.Max.X, Bounds.Min.Y + 1.0f)), list.Skin.Tokens.ResolveSeparator());
         }
     }
 }

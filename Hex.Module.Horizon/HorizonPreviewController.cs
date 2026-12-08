@@ -153,7 +153,10 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             () => HotReloadCSharp(),
             dockLayoutPath: !context.Options.SelfTest ? HorizonViewportView.DefaultDockLayoutPath : null,
             loadSavedDockLayout: !context.Options.SelfTest && !context.Options.Fresh,
-            externalDockHost: externalDockHost)
+            externalDockHost: externalDockHost,
+            workspaceRootProvider: () => context.Workspace.Folders.Count > 0 ? context.Workspace.Folders[0] : null,
+            onOpenFile: path => context.Documents.Open(path),
+            notifyStatus: msg => context.Notices.Say(msg))
         {
             OverlayUpdated = res =>
             {
@@ -821,6 +824,7 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             pendingSceneSaved = null;
             if (saved.Ok)
             {
+                viewport.ClearSceneDirty();
                 context.Notices.Say(context.Strings.Said("horizon.scene_saved", ("path", Path.GetFileName(saved.Path)), ("count", saved.EntityCount.ToString())));
             }
             else
@@ -858,6 +862,8 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
             viewport.UpdateViewport(dt);
         else if (viewport.HasExternalDockedPanes)
             viewport.UpdateExternalPanels(dt);
+        else
+            viewport.DrainUiActions();
 
         reloader.Update();
     }
@@ -918,9 +924,10 @@ internal sealed partial class HorizonPreviewController : IHorizonPreviewService
         if (!host.IsActive && HexModules.IsEnabled(HexModuleId.Horizon))
             host.Activate();
         reloader.ClearDiagnostics();
+        viewport.ClearTextureOnSessionEnd();
         ShowPreview(true);
         var surfaceBounds = viewport.Surface.Bounds;
-        float scale = viewport.Module?.Compositor.Scale is { } s and > 0.0f ? s : 1.0f;
+        float scale = viewport.Module?.Compositor.UIScale is { } s and > 0.0f ? s : 1.0f;
         HorizonViewportView.FitViewportRect(
             surfaceBounds,
             HorizonViewportView.ParseAspectChoice(null),

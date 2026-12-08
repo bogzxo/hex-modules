@@ -346,13 +346,6 @@ internal sealed partial class LocalAiController
         if (localAiDirty && !LocalAiEditing())
             RefreshLlamaSetup();
         PollLocalAiVram();
-        // The card of a run just started is brought to the top once it has been laid out
-        if (localAiScrollPending && localAiScrollTo is { } card && localAiScroll is { } scroll && !card.Bounds.IsEmpty)
-        {
-            localAiScrollPending = false;
-            localAiScrollTo = null;
-            scroll.ScrollToTop(card);
-        }
         // The models folder or the extra folders changed in the settings: scan again, so the lists aren't of the old folders
         // (asked at most every two seconds: it normalises every folder path, which is no work for each frame)
         long clock = Environment.TickCount64;

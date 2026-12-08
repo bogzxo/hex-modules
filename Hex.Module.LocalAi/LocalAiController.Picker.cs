@@ -178,8 +178,18 @@ internal sealed partial class LocalAiController
         OpenModelPicker(role, anchor, model =>
         {
             LocalAiRoles.Set(settings, role, model.Id);
+            if (role == LocalAiRole.Predict)
+                ApplyPredictModel(model);
             SaveSettings();
             RefreshSettingRow(role == LocalAiRole.Predict ? "local_ai_predict_model" : "local_ai_chat_model");
+            if (role == LocalAiRole.Predict)
+            {
+                RefreshSettingRow("local_ai_engine");
+                RefreshSettingRow("edit_predictions_provider");
+                RefreshSettingRow("edit_predictions_model");
+            }
+            InvalidatePredictionItem();
+            RefreshLlamaSetup();
             Say(Said("local_ai_picker.set_" + (role == LocalAiRole.Predict ? "predict" : "chat"), ("model", model.Name)));
         }, back);
     }

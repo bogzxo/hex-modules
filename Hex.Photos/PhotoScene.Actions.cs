@@ -6,6 +6,7 @@ using Hex.Core;
 using Hex.Core.Photos;
 using Hex.Shell;
 
+using Horizon.Engine;
 using Horizon.Graphics;
 using Horizon.Input;
 using Horizon.Logging;
@@ -31,6 +32,8 @@ internal sealed partial class PhotoScene
     private PhotoCache<PhotoCacheKey, PhotoTexture> thumbs = null!;
     private readonly PhotoFolderWatch watch = new();
     private readonly List<string> rewritten = [];
+    private readonly HashSet<string> deletingPaths = new(PhotoFolder.PathComparer);
+    private readonly ConcurrentQueue<(string Path, string? Problem)> deletedResults = new();
 
     // What other threads have to say (a copy done, a shell verb that failed), said on this one
     private readonly ConcurrentQueue<string> toSay = new();
@@ -104,7 +107,6 @@ internal sealed partial class PhotoScene
                     break;
             }
         }
-        thumbs.Keep(key => wanted.Contains(key));
     }
 
     /// <summary>After a walk or a pick: decode for the picture walked to, say where it is, a slideshow's clock started again.</summary>
@@ -128,6 +130,9 @@ internal sealed partial class PhotoScene
         if (overlay.Saying)
             Engine.WindowManager.RequestTickIn(0.25f);
 
+        TakeDeleted();
+        UpdateDecodeRetries();
+
         // The folder as it changes on the disk
         rewritten.Clear();
         if (folder is not null && watch.Apply(folder, rewritten))
@@ -138,6 +143,8 @@ internal sealed partial class PhotoScene
                 textures.Remove(Key(path, PhotoQuality.Full));
                 textures.Remove(Key(path, PhotoQuality.Fit));
                 thumbs.Remove(ThumbKey(path));
+                knownFullBytes.Remove(path);
+                decodeRetries.Remove(path);
                 problems.Remove(path);
                 framesTried.Remove(path);
                 InvalidateHeldFor(path);
@@ -147,12 +154,17 @@ internal sealed partial class PhotoScene
                 {
                     shownPath = null;
                     infoFor = null;
+                    view.ImagePath = null;
                 }
             }
+            var validPaths = new HashSet<string>(folder.Files, PhotoFolder.PathComparer);
+            textures.Keep(key => validPaths.Contains(key.Path) && PhotoBudget.ShouldKeepTexture(key, textures.Contains));
+            thumbs.Keep(key => validPaths.Contains(key.Path));
             if (folder.Current is null)
             {
                 StopAnimation();
                 view.Picture = null;
+                view.ImagePath = null;
                 shownPath = null;
                 infoFor = null;
             }
@@ -160,6 +172,8 @@ internal sealed partial class PhotoScene
             Want();
             UpdateTitle();
         }
+
+        SyncHdrDisplay();
 
         // The slideshow, round to the first after the last
         if (slideshowIn >= 0.0f && folder is not null)
@@ -328,33 +342,85 @@ internal sealed partial class PhotoScene
 
     private void DeleteNow(string path)
     {
-        try
-        {
-            Discard(path);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            overlay.Say(HexText.Get("photos_viewer.not_deleted", ("problem", e.Message)));
+        if (!deletingPaths.Add(path))
             return;
+
+        if (PhotoFolder.PathComparer.Equals(path, shownPath))
+        {
+            shownPath = null;
+            infoFor = null;
+            view.ImagePath = null;
         }
 
-        Log.Info($"[Photos] {path} went to the recycle bin.");
-        textures.Remove(Key(path, PhotoQuality.Full));
-        textures.Remove(Key(path, PhotoQuality.Fit));
-        thumbs.Remove(ThumbKey(path));
-        if (folder is null || !folder.Removed(path))
-            return;
-        overlay.Say(HexText.Get("photos_viewer.deleted", ("name", Path.GetFileName(path))));
-        shownPath = null;
-        if (folder.Current is null)
+        Action<string> discard = Discard;
+        _ = Task.Run(() =>
         {
-            // The last picture of the folder went, nothing left to show
-            view.Picture = null;
-            Leave();
-            return;
+            string? problem = null;
+            try
+            {
+                discard(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                problem = e.Message;
+            }
+            deletedResults.Enqueue((path, problem));
+            GameEngine.Instance?.WindowManager.Wake();
+        });
+    }
+
+    private void TakeDeleted()
+    {
+        while (deletedResults.TryDequeue(out var result))
+        {
+            string path = result.Path;
+            deletingPaths.Remove(path);
+            if (result.Problem is not null)
+            {
+                overlay.Say(HexText.Get("photos_viewer.not_deleted", ("problem", result.Problem)));
+                continue;
+            }
+
+            Log.Info($"[Photos] {path} went to the recycle bin.");
+            textures.Remove(Key(path, PhotoQuality.Full));
+            textures.Remove(Key(path, PhotoQuality.Fit));
+            thumbs.Remove(ThumbKey(path));
+            knownFullBytes.Remove(path);
+            decodeRetries.Remove(path);
+            problems.Remove(path);
+            framesTried.Remove(path);
+            InvalidateHeldFor(path);
+            if (PhotoFolder.PathComparer.Equals(path, animatedPath))
+                StopAnimation();
+            if (folder is null || !folder.Removed(path))
+                continue;
+            overlay.Say(HexText.Get("photos_viewer.deleted", ("name", Path.GetFileName(path))));
+            if (PhotoFolder.PathComparer.Equals(path, shownPath))
+            {
+                shownPath = null;
+                infoFor = null;
+                view.ImagePath = null;
+            }
+            if (folder.Current is null)
+            {
+                // The last picture of the folder went, nothing left to show
+                view.Picture = null;
+                view.ImagePath = null;
+                Leave();
+                return;
+            }
+            PlaceChrome();
+            Walked();
         }
-        PlaceChrome();
-        Walked();
+    }
+
+    private void SyncHdrDisplay()
+    {
+        if (view.Inspector.Source is null)
+            return;
+        var display = Horizon.Core.WindowManager.DisplayColor;
+        view.Inspector.DisplayHeadroom = settings.Hdr == "off" ? 1.0f : MathF.Max(1.0f, display.EffectiveHeadroom);
+        view.Inspector.SdrWhiteNits = display.SdrWhiteNits;
     }
 
     // A shell verb on the picture, said when it went wrong
@@ -386,8 +452,30 @@ internal sealed partial class PhotoScene
 
     private void Reveal()
     {
+        if (folder?.Current is not { } path)
+            return;
         if (OperatingSystem.IsWindows())
-            Shell(path => HexShellActions.Reveal(path));
+        {
+            Shell(static p => HexShellActions.Reveal(p));
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            string? problem;
+            try
+            {
+                problem = HexShellActions.Reveal(path);
+            }
+            catch (Exception e)
+            {
+                problem = e.Message;
+            }
+            if (problem is not null)
+            {
+                toSay.Enqueue(problem);
+                GameEngine.Instance?.WindowManager.Wake();
+            }
+        });
     }
 
     private void Wallpaper()
@@ -410,9 +498,11 @@ internal sealed partial class PhotoScene
             case InputKey.Delete:
                 Delete();
                 return true;
-            case InputKey.I when !press.Control:
+            case InputKey.I when !press.Control && !press.Alt && !press.Shift:
                 ToggleInfo();
                 return true;
+            case InputKey.I when press.Shift && !press.Control && !press.Alt && view.HdrControlsShown:
+                return false;
             case InputKey.F5:
                 ToggleSlideshow();
                 return true;
@@ -433,18 +523,20 @@ internal sealed partial class PhotoScene
         menu.Add(HexText.Get("photos_viewer.menu_copy"), CopyPicture, "Ctrl+C", "copy");
         menu.Add(HexText.Get("photos_viewer.menu_copy_path"), CopyPath, "Ctrl+Shift+C");
         menu.AddSeparator();
+        menu.Add(HexText.Get("photos_viewer.menu_reveal"), Reveal, "Ctrl+E", "folder-opened");
         if (OperatingSystem.IsWindows())
         {
             menu.Add(HexText.Get("photos_viewer.menu_open_with"), OpenWith);
-            menu.Add(HexText.Get("photos_viewer.menu_reveal"), Reveal, "Ctrl+E", "folder-opened");
             // Only where Windows can print the kind (Print Pictures for JPEG and PNG, nothing for a RAW without its app)
             if (folder?.Current is { } shown && HexShellActions.HasVerb(Path.GetExtension(shown), "print"))
                 menu.Add(HexText.Get("photos_viewer.menu_print"), Print, "Ctrl+P");
             menu.Add(HexText.Get("photos_viewer.menu_wallpaper"), Wallpaper);
-            menu.AddSeparator();
         }
+        menu.AddSeparator();
         menu.Add(HexText.Get("photos_viewer.menu_rotate"), () => view.Turn(clockwise: true), "R");
         menu.Add(HexText.Get("photos_viewer.menu_info"), ToggleInfo, "I");
+        if (view.HdrControlsShown)
+            menu.Add("HDR Inspector", () => { view.HdrInspectorOpen = !view.HdrInspectorOpen; Engine.WindowManager.NoteChange(); }, "Shift+I");
         menu.Add(HexText.Get("photos_viewer.menu_slideshow"), ToggleSlideshow, "F5");
         menu.Add(HexText.Get("photos_viewer.menu_fullscreen"), () => SetFullscreen(!fullscreen), "F11");
         menu.AddSeparator();
@@ -452,14 +544,7 @@ internal sealed partial class PhotoScene
         ContextMenu.Show(module, point, menu);
     }
 
-    private bool MenuShowing()
-    {
-        IReadOnlyList<UIComponent> children = module.Root.Children;
-        for (int i = 0; i < children.Count; i++)
-            if (children[i] is ContextMenu { Showing: not null })
-                return true;
-        return false;
-    }
+    private bool MenuShowing() => module.ActivePopup is ContextMenu { Showing: not null };
 
     private void StopExtras() => watch.Dispose();
 }

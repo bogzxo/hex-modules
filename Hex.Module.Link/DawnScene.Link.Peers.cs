@@ -126,7 +126,10 @@ internal sealed partial class LinkController
         IReadOnlyList<string> current = HexLinkRedial.LocalAddresses(loopbackOnly: false);
         PostLink(() =>
         {
-            if (!linkListeningForAddressChanges || linkListenAddresses.SequenceEqual(current))
+            if (!linkListeningForAddressChanges)
+                return;
+            linkDiscovery?.ScheduleRefresh();
+            if (linkListenAddresses.SequenceEqual(current))
                 return;
             linkListenAddresses = current;
             linkTailnet?.Refresh();

@@ -69,7 +69,7 @@ internal sealed class PhotoTextures : IDisposable
     private readonly ConcurrentQueue<(PhotoJob Job, PhotoAnimation Animation, TextureDefinition Definition)> frameUploads = new();
 
     /// <summary>The animations made textures since the last time, for the simulation thread.</summary>
-    public ConcurrentQueue<(PhotoJob Job, Texture[] Frames, int[] Delays)> MadeFrames { get; } = new();
+    public ConcurrentQueue<(PhotoJob Job, Texture[] Frames, int[] Delays, int LoopCount)> MadeFrames { get; } = new();
 
     /// <summary>A texture nobody shows any more, freed a few frames from now.</summary>
     public void Free(Texture texture)
@@ -106,7 +106,7 @@ internal sealed class PhotoTextures : IDisposable
                 textures[i] = made;
             }
             if (valid)
-                MadeFrames.Enqueue((animation.Job, textures, [.. animation.Animation.Delays]));
+                MadeFrames.Enqueue((animation.Job, textures, [.. animation.Animation.Delays], animation.Animation.LoopCount));
         }
         if (!Made.IsEmpty || !MadeFrames.IsEmpty)
             window.Wake();

@@ -455,8 +455,8 @@ internal sealed partial class AgenticController
 
         if (AgentFilePath(target) is { } full)
         {
-            ShowFace(Hex.Shell.HexFace.Dawn);
             OpenAt(full, Math.Max(0, line - 1), Math.Max(0, column - 1));
+            SwitchFace(Hex.Shell.HexFace.Dawn);
         }
     }
 

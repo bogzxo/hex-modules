@@ -33,8 +33,75 @@ internal sealed partial class AgenticController
                 ("kind", McpSchema.OneOf("What it is, finding by default.", MAIL_KINDS))], "text")), AgentMessage),
         new(new McpTool("hex_agent_inbox", "Read your messages",
             "The messages other agents sent you that you haven't read, who from and what kind, oldest first. Look between steps of a long task, an instruction from the agent that started you changes what you're to do.",
-            McpSchema.Empty()), AgentInbox)
+            McpSchema.Empty()), AgentInbox),
+        new(new McpTool("hex_board_set", "Write shared family blackboard entry",
+            "Store or update a structured finding, contract, or decision in the shared scratchpad for your agent family so sibling workers and coordinators can read it without repeating prose messages. Pass an empty value to remove a key.",
+            McpSchema.Object([
+                ("key", McpSchema.String("Short key name (e.g. 'api-contract', 'build-status').")),
+                ("value", McpSchema.String("Value text to store, or empty string to delete the key."))], "key", "value")), BoardSet, TakesCaller: true),
+        new(new McpTool("hex_board_get", "Read shared family blackboard",
+            "Read one key or list all keys stored in your agent family's shared blackboard.",
+            McpSchema.Object([("key", McpSchema.String("Optional key to read; omit to read all entries."))]), ReadOnly: true), BoardGet, TakesCaller: true)
     ];
+
+    internal sealed record HexBoardEntry(string Value, string Author, long UpdatedAt);
+
+    // Shared key-value scratchpad per agent family root ID (0 for external clients outside a chat family)
+    private readonly Dictionary<int, Dictionary<string, HexBoardEntry>> familyBoards = [];
+
+    private int BoardFamilyOf(JsonObject args) =>
+        CallerOf(args) is { } caller && ChatById(caller) is { } chat ? RootOf(chat).Id : 0;
+
+    internal IEnumerable<McpToolResult?> BoardSet(JsonObject args)
+    {
+        string key = (args.String("key") ?? string.Empty).Trim();
+        if (key.Length == 0 || key.Length > 80)
+        {
+            yield return McpToolResult.Error("key must be 1 to 80 characters.");
+            yield break;
+        }
+        string value = args.String("value") ?? string.Empty;
+        int family = BoardFamilyOf(args);
+        if (!familyBoards.TryGetValue(family, out var board))
+            familyBoards[family] = board = new Dictionary<string, HexBoardEntry>(StringComparer.OrdinalIgnoreCase);
+
+        if (value.Length == 0)
+        {
+            bool removed = board.Remove(key);
+            yield return McpToolResult.Text(removed ? $"Removed '{key}' from family blackboard." : $"'{key}' was not set.");
+            yield break;
+        }
+
+        string author = CallerOf(args) is { } caller && ChatById(caller) is { } chat ? MailName(chat) : "external";
+        board[key] = new HexBoardEntry(value, author, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        yield return McpToolResult.Text($"Saved '{key}' ({value.Length} chars) to family blackboard.");
+    }
+
+    internal IEnumerable<McpToolResult?> BoardGet(JsonObject args)
+    {
+        int family = BoardFamilyOf(args);
+        if (!familyBoards.TryGetValue(family, out var board) || board.Count == 0)
+        {
+            yield return McpToolResult.Text("Family blackboard is empty.");
+            yield break;
+        }
+
+        if (args.String("key")?.Trim() is { Length: > 0 } key)
+        {
+            if (!board.TryGetValue(key, out HexBoardEntry? entry))
+            {
+                yield return McpToolResult.Error($"No blackboard entry '{key}'. Available keys: {string.Join(", ", board.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))}.");
+                yield break;
+            }
+            yield return McpToolResult.Text($"[{key}] (by {entry.Author})\n{entry.Value}");
+            yield break;
+        }
+
+        var sb = new StringBuilder($"{board.Count} blackboard entr{(board.Count == 1 ? "y" : "ies")}:\n");
+        foreach (var (k, entry) in board.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
+            sb.Append($"- {k} (by {entry.Author}): {entry.Value}\n");
+        yield return McpToolResult.Text(sb.ToString().TrimEnd());
+    }
 
     /// <summary>The chat at the top of a chat's family, the one somebody started.</summary>
     private HexAgentChat RootOf(HexAgentChat chat) => hub.RootOf(chat);

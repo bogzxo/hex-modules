@@ -27,14 +27,7 @@ internal static class HexAgentChatApi
             IRuntimeValue? answered = args.Has(2) ? args[2] : null;
             HexAgentEntry asked = chat.Approval(args.Text(0, "Allow this?"), args.Has(1) ? HexJson.Short(args[1]) : string.Empty,
                 allowed => { if (answered is not null) call?.Invoke(answered, [new BooleanValue(allowed)]); });
-            return Natives.Action("withdraw", _ =>
-            {
-                if (asked.Answer is null)
-                    return;
-                asked.Answer = null;
-                asked.State = HexAgentToolState.Failed;
-                chat.Touch(asked);
-            });
+            return Natives.Action("withdraw", _ => chat.WithdrawPending(asked));
         })),
         // The agent asking the person a question (Claude Code's AskUserQuestion), a card with its options and a box for an
         // answer of their own, question(text, options, recommended, seconds, answered). The extension's function is called
@@ -49,14 +42,7 @@ internal static class HexAgentChatApi
             HexAgentEntry asked = chat.Question(args.Text(0, "?"), options, recommended, seconds,
                 answer => { if (answered is not null) call?.Invoke(answered, [answer is null ? Values.Null : new StringValue(answer)]); }, multiple);
             questionAsked?.Invoke();
-            return Natives.Action("withdraw", _ =>
-            {
-                if (asked.Respond is null)
-                    return;
-                asked.Respond = null;
-                asked.State = HexAgentToolState.Failed;
-                chat.Touch(asked);
-            });
+            return Natives.Action("withdraw", _ => chat.WithdrawPending(asked));
         })),
         // The models the agent system says it has, [{ id, name }], each said by its name wherever Hex says a model
         ("models", Natives.Action("models", args =>
@@ -79,7 +65,7 @@ internal static class HexAgentChatApi
             return new BooleanValue(line.Length > 0 && write(line.ReplaceLineEndings(" ")));
         })),
         ("folder", new StringValue(folder)),
-        ("private_worktree", chat.LinkDraft is not null ? Values.True : Values.False),
+        ("private_worktree", chat.LinkDraft is not null || !string.IsNullOrWhiteSpace(chat.LocalWorktreePath) ? Values.True : Values.False),
         ("session", Natives.Function("session", args =>
         {
             if (args.Has(0) && args[0] is StringValue said && said.Value.Length > 0)

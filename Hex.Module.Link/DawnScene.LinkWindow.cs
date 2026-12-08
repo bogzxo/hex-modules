@@ -240,7 +240,7 @@ internal sealed partial class LinkController
         DrawLinkShare();
         DrawLinkNearby();
         DrawLinkActivity();
-        LinkReadableChips(linkWindow);
+        // Badge now guarantees 4.5:1 ink contrast on light surfaces natively.
         if (linkNameBox is not null && chrome.Compositor.Focus != linkNameBox && linkNameBox.Text != settings.LinkName)
             linkNameBox.Text = settings.LinkName;
         if (linkNameBox is not null)

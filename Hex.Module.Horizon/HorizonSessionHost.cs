@@ -58,6 +58,7 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
     private HorizonBridgeServer? bridge;
     private DotnetHotReloadSession? hotReload;
     private JsonObject? pendingRestoreSnapshot;
+    private Process? buildProcess;
     private Process? gameProcess;
     private volatile int gameProcessId;
     private volatile bool userStopping;
@@ -354,11 +355,12 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
         _ = Task.Run(() => BuildAndLaunchAsync(project, server, hr, attachDebugger: false, cts.Token));
     }
 
-    /// <summary>Stops the active child game session cleanly.</summary>
+    /// <summary>Stops the active child game session cleanly without blocking the caller thread.</summary>
     public void Stop()
     {
         HorizonBridgeServer? oldBridge;
         DotnetHotReloadSession? oldHotReload;
+        Process? oldBuildProc;
         Process? oldProc;
         CancellationTokenSource? oldCts;
         bool notifyStop;
@@ -375,6 +377,8 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
             bridge = null;
             oldHotReload = hotReload;
             hotReload = null;
+            oldBuildProc = buildProcess;
+            buildProcess = null;
             oldProc = gameProcess;
             gameProcess = null;
             gameProcessId = 0;
@@ -402,29 +406,18 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
         try { oldCts?.Cancel(); } catch { }
         try { oldBridge?.SendControl(BridgeControlAction.Stop); } catch { }
 
-        if (oldProc is not null)
-        {
-            try
-            {
-                if (!oldProc.HasExited && !oldProc.WaitForExit(350))
-                    oldProc.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-            }
-            finally
-            {
-                try { oldProc.Dispose(); } catch { }
-            }
-        }
-
         if (oldBridge is not null)
-        {
             UnhookBridge(oldBridge);
-            oldBridge.Dispose();
-        }
-        oldHotReload?.Dispose();
-        oldCts?.Dispose();
+
+        // Give bridge writer loop a brief window to flush Stop when stopping a debugger-launched
+        // target with no owned Process handle, without ever blocking the UI thread.
+        DisposeSessionResourcesAsync(
+            oldBuildProc,
+            oldProc,
+            oldBridge,
+            oldHotReload,
+            oldCts,
+            bridgeGraceDelayMs: oldProc is null ? 50 : 0);
 
         if (notifyStop)
             NotifyChanged();
@@ -541,30 +534,77 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
             for (int i = 0; i < args.Count; i++)
                 buildPsi.ArgumentList.Add(args[i]);
 
-            using var buildProc = Process.Start(buildPsi)
+            Process buildProc = Process.Start(buildPsi)
                 ?? throw new InvalidOperationException("Could not start 'dotnet build'.");
+            bool registeredBuildProc = false;
+            CancellationTokenRegistration buildCancelReg = default;
+            string cleanedOut;
+            DotnetEvaluation? eval;
+            string errorText;
+            int buildExitCode;
+            try
+            {
+                lock (sessionLock)
+                {
+                    if (!userStopping && !ct.IsCancellationRequested && ReferenceEquals(bridge, server))
+                    {
+                        buildProcess = buildProc;
+                        registeredBuildProc = true;
+                    }
+                }
 
-            var output = new StringBuilder();
-            var error = new StringBuilder();
-            Task readOut = ReadStreamLinesAsync(buildProc.StandardOutput, "info", output, ct);
-            Task readErr = ReadStreamLinesAsync(buildProc.StandardError, "error", error, ct);
+                if (!registeredBuildProc)
+                {
+                    try { if (!buildProc.HasExited) buildProc.Kill(entireProcessTree: true); } catch { }
+                    buildProc.Dispose();
+                    return;
+                }
 
-            await buildProc.WaitForExitAsync(ct).ConfigureAwait(false);
-            await Task.WhenAll(readOut, readErr).ConfigureAwait(false);
+                buildCancelReg = ct.Register(() =>
+                {
+                    try { if (!buildProc.HasExited) buildProc.Kill(entireProcessTree: true); } catch { }
+                });
 
-            if (ct.IsCancellationRequested || userStopping)
-                return;
+                var output = new StringBuilder();
+                var error = new StringBuilder();
+                Task readOut = ReadStreamLinesAsync(buildProc.StandardOutput, "info", output, ct);
+                Task readErr = ReadStreamLinesAsync(buildProc.StandardError, "error", error, ct);
 
-            string cleanedOut = DotnetDebugTarget.SplitBuildProperties(project.ProjectPath, output.ToString(), out DotnetEvaluation? eval);
+                await buildProc.WaitForExitAsync(ct).ConfigureAwait(false);
+                await Task.WhenAll(readOut, readErr).ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested || userStopping)
+                    return;
+
+                cleanedOut = DotnetDebugTarget.SplitBuildProperties(project.ProjectPath, output.ToString(), out eval);
+                buildExitCode = buildProc.ExitCode;
+                errorText = error.ToString().Trim();
+            }
+            finally
+            {
+                buildCancelReg.Dispose();
+                bool ownedByThisFrame;
+                lock (sessionLock)
+                {
+                    ownedByThisFrame = ReferenceEquals(buildProcess, buildProc);
+                    if (ownedByThisFrame)
+                        buildProcess = null;
+                }
+                if (ownedByThisFrame)
+                {
+                    try { if (!buildProc.HasExited) buildProc.Kill(entireProcessTree: true); } catch { }
+                    try { buildProc.Dispose(); } catch { }
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(cleanedOut))
                 EnqueueLog("info", cleanedOut.Trim());
 
-            if (buildProc.ExitCode != 0)
+            if (buildExitCode != 0)
             {
-                string errText = error.ToString().Trim();
-                FailSession(string.IsNullOrEmpty(errText)
-                    ? $"Build failed with exit code {buildProc.ExitCode}."
-                    : errText);
+                FailSession(string.IsNullOrEmpty(errorText)
+                    ? $"Build failed with exit code {buildExitCode}."
+                    : errorText);
                 return;
             }
 
@@ -643,6 +683,13 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
             }
 
             SetState(HorizonSessionState.Starting);
+
+            // A game built with an engine from before the preview bridge never says hello: it opens a window of its own and
+            // the preview sat on Starting for as long as it ran, with nothing said. Under a debugger it waits to be attached
+            // to first, which can take as long as it takes
+            if (!attachDebugger)
+                _ = Task.Run(() => FailWhenNeverConnectedAsync(project, server, child, ct), ct);
+
             _ = Task.Run(() => PumpProcessLinesAsync(child.StandardOutput, "info", ct), ct);
             _ = Task.Run(() => PumpProcessLinesAsync(child.StandardError, "error", ct), ct);
 
@@ -685,6 +732,34 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
         catch
         {
         }
+    }
+
+    // How long a started game has to say hello over the bridge before it's taken for one that has no bridge
+    private const int BRIDGE_HELLO_TIMEOUT_MS = 30_000;
+
+    /// <summary>
+    /// Fails the session, with the reason said, when the game is still running after <see cref="BRIDGE_HELLO_TIMEOUT_MS"/>
+    /// and has never connected to the preview.
+    /// </summary>
+    private async Task FailWhenNeverConnectedAsync(HorizonGameProject project, HorizonBridgeServer server, Process child, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(BRIDGE_HELLO_TIMEOUT_MS, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        lock (sessionLock)
+        {
+            if (userStopping || !ReferenceEquals(bridge, server) || !ReferenceEquals(gameProcess, child) || state != HorizonSessionState.Starting)
+                return;
+        }
+
+        FailSession($"'{project.Name}' started but never connected to the Game Preview, so it ran in a window of its own and was stopped. " +
+            "Its Horizon engine has no preview bridge: build the game with a Horizon engine newer than 2.3.1, or with the engine's source.");
     }
 
     private void OnHelloReceived(HorizonBridgeHelloInfo info)
@@ -828,7 +903,61 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
             return;
 
         if (error is not null)
+        {
             FailSession(error.Message);
+            return;
+        }
+
+        // For normal child launches, OnChildProcessExited handles transition + exit-code reporting.
+        // For debugger-launched sessions where HorizonSessionHost owns no Process handle, clean pipe
+        // EOF means the debuggee exited normally and we must tear down & transition to Stopped here.
+        HorizonBridgeServer? staleBridge;
+        DotnetHotReloadSession? staleHotReload;
+        CancellationTokenSource? staleCts;
+        bool notifyStop;
+        lock (sessionLock)
+        {
+            if (userStopping || gameProcess is not null)
+                return;
+
+            staleBridge = bridge;
+            bridge = null;
+            staleHotReload = hotReload;
+            hotReload = null;
+            staleCts = launchCts;
+            launchCts = null;
+            buildProcess = null;
+            detachedByHotReload = false;
+            pendingRestoreSnapshot = null;
+            gameProcessId = 0;
+            activeDebugger = "none";
+            layoutOutlines = false;
+            physicsOutlines = false;
+            performanceOverlayDetail = 0;
+            Volatile.Write(ref latestFps, 0.0);
+            Volatile.Write(ref latestFrameTimeMs, 0.0);
+            latestSceneName = string.Empty;
+            latestTimeScale = 1.0f;
+            notifyStop = state != HorizonSessionState.Stopped;
+            state = HorizonSessionState.Stopped;
+        }
+
+        lock (frameLock)
+        {
+            frameWidth = 0;
+            frameHeight = 0;
+            frameGeneration = 0;
+            externalHandle = default;
+            externalGeneration = 0;
+        }
+
+        if (staleBridge is not null)
+            UnhookBridge(staleBridge);
+        try { staleCts?.Cancel(); } catch { }
+        DisposeSessionResourcesAsync(null, null, staleBridge, staleHotReload, staleCts);
+
+        if (notifyStop)
+            NotifyChanged();
     }
 
     private void OnChildProcessExited(Process child, HorizonBridgeServer server)
@@ -836,7 +965,9 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
         int exitCode = 0;
         try { exitCode = child.ExitCode; } catch { }
 
-        HorizonBridgeServer? staleBridge = null;
+        HorizonBridgeServer? staleBridge;
+        DotnetHotReloadSession? staleHotReload;
+        CancellationTokenSource? staleCts;
         string? errDetail;
         lock (sessionLock)
         {
@@ -847,6 +978,10 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
 
             staleBridge = bridge;
             bridge = null;
+            staleHotReload = hotReload;
+            hotReload = null;
+            staleCts = launchCts;
+            launchCts = null;
             gameProcess = null;
             gameProcessId = 0;
             activeDebugger = "none";
@@ -862,6 +997,8 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
 
         if (staleBridge is not null)
             UnhookBridge(staleBridge);
+        try { staleCts?.Cancel(); } catch { }
+        DisposeSessionResourcesAsync(null, child, staleBridge, staleHotReload, staleCts);
 
         if (exitCode != 0)
         {
@@ -879,13 +1016,26 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
     private void FailSession(string message)
     {
         HorizonBridgeServer? staleBridge;
+        DotnetHotReloadSession? staleHotReload;
+        Process? staleProc;
+        Process? staleBuildProc;
+        CancellationTokenSource? staleCts;
         lock (sessionLock)
         {
             if (userStopping || state == HorizonSessionState.Stopped)
                 return;
             staleBridge = bridge;
             bridge = null;
+            staleHotReload = hotReload;
+            hotReload = null;
+            staleProc = gameProcess;
+            gameProcess = null;
+            staleBuildProc = buildProcess;
+            buildProcess = null;
+            staleCts = launchCts;
+            launchCts = null;
             gameProcessId = 0;
+            activeDebugger = "none";
             Volatile.Write(ref latestFps, 0.0);
             Volatile.Write(ref latestFrameTimeMs, 0.0);
             latestSceneName = string.Empty;
@@ -894,8 +1044,65 @@ public sealed class HorizonSessionHost : IHexModuleHost, IDisposable
         }
         if (staleBridge is not null)
             UnhookBridge(staleBridge);
+        try { staleCts?.Cancel(); } catch { }
+        DisposeSessionResourcesAsync(staleBuildProc, staleProc, staleBridge, staleHotReload, staleCts);
         EnqueueLogInternal("error", message, fromBridge: false, skipDedup: true);
         NotifyChanged();
+    }
+
+    private static void DisposeSessionResourcesAsync(
+        Process? buildProc,
+        Process? childProc,
+        HorizonBridgeServer? server,
+        DotnetHotReloadSession? hr,
+        CancellationTokenSource? cts,
+        int bridgeGraceDelayMs = 0)
+    {
+        if (buildProc is null && childProc is null && server is null && hr is null && cts is null)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            if (buildProc is not null)
+            {
+                try
+                {
+                    if (!buildProc.HasExited)
+                        buildProc.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    try { buildProc.Dispose(); } catch { }
+                }
+            }
+
+            if (childProc is not null)
+            {
+                try
+                {
+                    if (!childProc.HasExited && !childProc.WaitForExit(350))
+                        childProc.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    try { childProc.Dispose(); } catch { }
+                }
+            }
+            else if (bridgeGraceDelayMs > 0 && server is not null)
+            {
+                try { await Task.Delay(bridgeGraceDelayMs).ConfigureAwait(false); } catch { }
+            }
+
+            try { server?.Dispose(); } catch { }
+            try { hr?.Dispose(); } catch { }
+            try { cts?.Dispose(); } catch { }
+        });
     }
 
     private void SetState(HorizonSessionState next)

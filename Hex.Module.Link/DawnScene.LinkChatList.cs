@@ -131,9 +131,10 @@ internal sealed partial class LinkController
             {
                 bool knownIp = IPAddress.TryParse(address, out IPAddress? ip);
                 bool vpn = ip is not null && LinkIsVpn(ip);
-                route = Said(!knownIp ? "link.devices_route_network" : vpn ? "link.devices_route_vpn" : "link.devices_route_lan");
+                bool network = !knownIp || (!vpn && !HexLinkAddresses.IsPrivate(ip!));
+                route = Said(network ? "link.devices_route_network" : vpn ? "link.devices_route_vpn" : "link.devices_route_lan");
                 string choice = preferred is { } chosen ? LinkRouteAddress(chosen) : Said("link.devices_route_auto");
-                routeTip = Said(!knownIp ? "link.tip_route_network" : vpn ? "link.tip_route_vpn" : "link.tip_route") + " " +
+                routeTip = Said(network ? "link.tip_route_network" : vpn ? "link.tip_route_vpn" : "link.tip_route") + " " +
                     Said("link.devices_route_tip", ("address", address), ("choice", choice));
             }
             var device = new LinkChatDevice(id, name, true, peer.Granted, rows, version, default, route, routeTip);

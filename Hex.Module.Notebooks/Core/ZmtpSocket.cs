@@ -105,7 +105,19 @@ internal sealed class ZmtpSocket : IAsyncDisposable
     }
 
     /// <summary>Sends a message of frames. Safe from more than one thread, one message goes whole before the next.</summary>
-    public async Task SendAsync(IReadOnlyList<byte[]> frames, CancellationToken cancel, bool raw = false)
+    public Task SendAsync(IReadOnlyList<byte[]> frames, CancellationToken cancel, bool raw = false) =>
+        SendCoreAsync(async (_, token) =>
+        {
+            if (kind == ZmtpKind.Req && !raw)
+                await WriteFrameAsync([], MORE, token).ConfigureAwait(false);
+            for (int i = 0; i < frames.Count; i++)
+                await WriteFrameAsync(frames[i], i < frames.Count - 1 ? MORE : (byte)0, token).ConfigureAwait(false);
+        }, cancel);
+
+    private Task SendCommandAsync(byte[] command, CancellationToken cancel) =>
+        SendCoreAsync((_, token) => WriteFrameAsync(command, COMMAND, token), cancel);
+
+    private async Task SendCoreAsync(Func<NetworkStream, CancellationToken, Task> write, CancellationToken cancel)
     {
         NetworkStream? to;
         lock (sendGate)
@@ -124,10 +136,7 @@ internal sealed class ZmtpSocket : IAsyncDisposable
             if (disposed)
                 throw new ObjectDisposedException(nameof(ZmtpSocket));
 
-            if (kind == ZmtpKind.Req && !raw)
-                await WriteFrameAsync([], MORE, cancel).ConfigureAwait(false);
-            for (int i = 0; i < frames.Count; i++)
-                await WriteFrameAsync(frames[i], i < frames.Count - 1 ? MORE : (byte)0, cancel).ConfigureAwait(false);
+            await write(to, cancel).ConfigureAwait(false);
             await to.FlushAsync(cancel).ConfigureAwait(false);
         }
         finally
@@ -145,8 +154,8 @@ internal sealed class ZmtpSocket : IAsyncDisposable
     }
 
     /// <summary>
-    /// The next message, every frame of it, commands in between skipped (a PING, say). A Req's empty frame in front is
-    /// taken off. Throws once the connection's gone.
+    /// The next message, every frame of it, replying PONG to any ZMTP PING command along the way. A Req's empty frame in
+    /// front is taken off. Throws once the connection's gone.
     /// </summary>
     public async Task<List<byte[]>> ReceiveAsync(CancellationToken cancel)
     {
@@ -155,7 +164,11 @@ internal sealed class ZmtpSocket : IAsyncDisposable
         {
             var (body, flags) = await ReadFrameAsync(cancel).ConfigureAwait(false);
             if ((flags & COMMAND) != 0)
+            {
+                if (StartsWithName(body, "PING"))
+                    await SendCommandAsync(MakePong(body), cancel).ConfigureAwait(false);
                 continue;
+            }
 
             frames.Add(body);
             if ((flags & MORE) == 0)
@@ -165,6 +178,18 @@ internal sealed class ZmtpSocket : IAsyncDisposable
         if (kind == ZmtpKind.Req && frames.Count > 0 && frames[0].Length == 0)
             frames.RemoveAt(0);
         return frames;
+    }
+
+    internal static byte[] MakePong(byte[] pingBody)
+    {
+        int contextOffset = pingBody.Length >= 7 ? 7 : pingBody.Length;
+        int contextLength = pingBody.Length - contextOffset;
+        byte[] pong = new byte[5 + contextLength];
+        pong[0] = 4;
+        "PONG"u8.CopyTo(pong.AsSpan(1));
+        if (contextLength > 0)
+            pingBody.AsSpan(contextOffset, contextLength).CopyTo(pong.AsSpan(5));
+        return pong;
     }
 
     // Helper method for the 64 bytes each end starts with, version 3.0, the NULL mechanism, as the client

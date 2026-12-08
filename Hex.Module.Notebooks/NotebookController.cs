@@ -35,9 +35,21 @@ internal sealed partial class NotebookController(INotebookHost host) : INotebook
     private float CODE_TEXT => host.CodeTextScale;
     private float CaretGlide => host.CaretGlide;
 
+    private string? lastKernelError;
+
     private string Said(string key, params (string Name, string Value)[] filled) => Context.Strings.Said(key, filled);
-    private void Say(string message, bool error = false) => Context.Notices.Say(message, error);
-    private UINotification Notify(string message, bool error = false, params (string Label, Action Pressed)[] actions) => Context.Notices.Notify(message, error, actions);
+    private void Say(string message, bool error = false)
+    {
+        if (error)
+            lastKernelError = message;
+        Context.Notices.Say(message, error);
+    }
+    private UINotification Notify(string message, bool error = false, params (string Label, Action Pressed)[] actions)
+    {
+        if (error)
+            lastKernelError = message;
+        return Context.Notices.Notify(message, error, actions);
+    }
     private bool Open(string path) => Context.Documents.Open(path);
     private void OpenAt(string path, int line, int column) => Context.Documents.OpenAt(path, line, column);
     private void Rewrite(HexDocument of, string text) => Context.Documents.Rewrite(of, text);
@@ -272,9 +284,20 @@ internal sealed partial class NotebookController(INotebookHost host) : INotebook
         }
     }
 
+    private List<string> KernelWorkspaceFolders(HexDocument? doc = null)
+    {
+        var folders = new List<string>();
+        if (doc?.Path is { } path && Path.GetDirectoryName(Path.GetFullPath(path)) is { } folder)
+            folders.Add(folder);
+        foreach (string root in Context.Workspace.Folders)
+            folders.Add(root);
+        return folders;
+    }
+
     /// <summary>The notebook of a document, read from its JSON the first time it's asked for.</summary>
     private HexNotebook NotebookOf(HexDocument of)
     {
+        KernelSpecs.SetDefaultWorkspaceFolders(KernelWorkspaceFolders(of));
         if (!notebooks.TryGetValue(of, out HexNotebook? notebook))
         {
             notebooks[of] = notebook = new HexNotebook { Document = of };
@@ -317,10 +340,20 @@ internal sealed partial class NotebookController(INotebookHost host) : INotebook
     /// <summary>The cells changed, their JSON written a moment from now (now, for a change that isn't typing).</summary>
     private void NotebookChanged(HexNotebook notebook, bool now = false)
     {
-        notebook.Changed = true;
-        notebook.WriteIn = now ? 0.0f : NOTEBOOK_WRITE_AFTER;
+        MarkNotebookChanged(notebook, now, host.OnDocumentTabsDirty);
         notebookUiStamp++;
         CellsToServer(notebook, now);
+    }
+
+    internal static void MarkNotebookChanged(HexNotebook notebook, bool now, Action? onTabsDirty = null)
+    {
+        notebook.Changed = true;
+        notebook.WriteIn = now ? 0.0f : NOTEBOOK_WRITE_AFTER;
+        if (notebook.Unreadable is null && !notebook.Document.Modified)
+        {
+            notebook.Document.Modified = true;
+            onTabsDirty?.Invoke();
+        }
     }
 
     // The code cells as they are now, for the language's server to read as one file (HexLanguages.Notebooks), what it says
@@ -373,7 +406,9 @@ internal sealed partial class NotebookController(INotebookHost host) : INotebook
     }
 
     // Helper method to write the cells into the document as its JSON, one step to undo, only when it's something else
-    private void WriteNotebook(HexNotebook notebook)
+    private void WriteNotebook(HexNotebook notebook) => FlushNotebookModel(notebook, Rewrite, host.OnDocumentTabsDirty);
+
+    internal static void FlushNotebookModel(HexNotebook notebook, Action<HexDocument, string> rewrite, Action? onTabsDirty = null)
     {
         notebook.Changed = false;
         if (notebook.Unreadable is not null)
@@ -381,20 +416,35 @@ internal sealed partial class NotebookController(INotebookHost host) : INotebook
 
         // Against what was last read or written, the document's own text is the whole of it made again
         string json = NotebookFile.Write(notebook.Model);
-        if (string.Equals(json, notebook.Json, StringComparison.Ordinal) && notebook.Document.Editor.Document.Version == notebook.JsonVersion)
-            return;
-
-        Rewrite(notebook.Document, json);
-        notebook.Json = json;
-        notebook.JsonVersion = notebook.Document.Editor.Document.Version;
+        if (!string.Equals(json, notebook.Json, StringComparison.Ordinal) || notebook.Document.Editor.Document.Version != notebook.JsonVersion)
+        {
+            rewrite(notebook.Document, json);
+            notebook.Json = json;
+            notebook.JsonVersion = notebook.Document.Editor.Document.Version;
+        }
         notebook.Document.Modified = !notebook.Document.Editor.Document.TextEquals(notebook.Document.SavedCode) || notebook.Document.CrLf != notebook.Document.SavedCrLf;
-        host.OnDocumentTabsDirty();
+        onTabsDirty?.Invoke();
     }
 
-    /// <summary>Whatever the cells have that the JSON hasn't yet written into it, before the file's saved.</summary>
+    /// <summary>Whatever the cells have that the JSON hasn't yet written into it, before the file's saved or closed.</summary>
     public void FlushNotebook(HexDocument of)
     {
-        if (notebooks.TryGetValue(of, out HexNotebook? notebook) && notebook.Changed)
+        if (!notebooks.TryGetValue(of, out HexNotebook? notebook))
+            return;
+
+        if (notebook.Unreadable is null && ReferenceEquals(notebook, notebookShown))
+        {
+            foreach (NotebookCellView view in cellViews)
+            {
+                if (ReferenceEquals(view.Notebook, notebook) && !view.Editor.Document.TextEquals(view.Cell.Source))
+                {
+                    view.Cell.Source = view.Editor.Text;
+                    notebook.Changed = true;
+                }
+            }
+        }
+
+        if (notebook.Changed)
             WriteNotebook(notebook);
     }
 
@@ -412,6 +462,8 @@ internal sealed partial class NotebookController(INotebookHost host) : INotebook
         HexNotebook? showing = shown ? NotebookOf(document) : null;
         if (showing != notebookShown)
         {
+            if (notebookShown is not null)
+                FlushNotebook(notebookShown.Document);
             notebookShown = showing;
             if (showing is not null)
                 showing.Remake = true;

@@ -7,17 +7,18 @@ internal sealed partial class HexDesigner
     // What can be added, in the order the buttons for it come.
     internal static readonly string[] Palette =
     [
-        "stack", "collapsible", "grid", "panel", "scroll", "label", "button", "toggle", "textbox", "number_box", "selector",
-        "dropdown", "list", "slider", "color_picker", "progress_bar", "image", "tabs", "divider", "spacer",
-        "readout", "meter", "graph", "segments", "include"
+        "stack", "collapsible", "grid", "panel", "scroll", "tabs", "dock_workspace", "window", "include",
+        "label", "button", "toggle", "textbox", "number_box", "selector", "dropdown", "list", "slider", "color_picker",
+        "progress_bar", "image", "symbol", "divider", "spacer", "readout", "meter", "graph", "segments",
+        "tab_strip", "breadcrumbs", "status_bar", "menu_bar", "table", "tree_view"
     ];
 
-    // The same in the Layout menu's Add, a menu of each kind of them, all twenty five in one ran off a small window
+    // The same in the Layout menu's Add, a menu of each kind of them
     internal static readonly (string Key, string[] Kinds)[] PaletteGroups =
     [
-        ("designer_selection.add_containers", ["stack", "collapsible", "grid", "panel", "scroll", "tabs", "include"]),
+        ("designer_selection.add_containers", ["stack", "collapsible", "grid", "panel", "scroll", "tabs", "dock_workspace", "window", "include"]),
         ("designer_selection.add_controls", ["button", "toggle", "textbox", "number_box", "selector", "dropdown", "list", "slider", "color_picker"]),
-        ("designer_selection.add_display", ["label", "image", "progress_bar", "readout", "meter", "graph", "segments", "divider", "spacer"])
+        ("designer_selection.add_display", ["label", "image", "symbol", "progress_bar", "readout", "meter", "graph", "segments", "divider", "spacer", "tab_strip", "breadcrumbs", "status_bar", "menu_bar", "table", "tree_view"])
     ];
 
     // The properties that are one of a few words, and the words, see HidlComponents
@@ -27,6 +28,12 @@ internal sealed partial class HexDesigner
     private static readonly Dictionary<string, (float Min, float Max)> Ranges = new()
     {
         ["progress"] = (0.0f, 1.0f),
+        ["opacity"] = (0.0f, 1.0f),
+        ["radius"] = (0.0f, 32.0f),
+        ["spacing"] = (0.0f, 48.0f),
+        ["text_scale"] = (0.08f, 0.5f),
+        ["lbl_scale"] = (0.08f, 0.5f),
+        ["hover_amount"] = (0.0f, 0.25f),
         ["intro_time"] = (0.0f, 2.0f),
         ["intro_delay"] = (0.0f, 2.0f),
         ["stagger"] = (0.0f, 0.5f),

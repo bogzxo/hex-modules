@@ -144,7 +144,8 @@ internal sealed partial class NotebookController
         {
             Notebook notebook = Notebook.Empty();
             string language = arguments.String("language") is { Length: > 0 } said ? said : "python";
-            if (KernelSpecs.For(KernelSpecs.Find(), null, language) is { } spec)
+            List<string> folders = [Path.GetDirectoryName(Path.GetFullPath(path))!, .. Context.Workspace.Folders];
+            if (KernelSpecs.For(KernelSpecs.Find(folders), null, language) is { } spec)
                 notebook.UseKernel(spec, []);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, NotebookFile.Write(notebook));
@@ -210,12 +211,18 @@ internal sealed partial class NotebookController
         {
             case "set" when there:
                 cells[index].Source = arguments.String("source") ?? string.Empty;
+                notebook.Waiting.Remove(cells[index]);
+                if (notebook.Run.IsQueued(cells[index]))
+                    notebook.Run.DropCell(cells[index]);
                 break;
             case "insert" when index >= 0:
                 index = Math.Min(index, cells.Count);
                 cells.Insert(index, new NotebookCell { Kind = kind, Source = arguments.String("source") ?? string.Empty });
                 break;
             case "delete" when there:
+                NotebookCell removed = cells[index];
+                notebook.Waiting.Remove(removed);
+                notebook.Run.DropCell(removed);
                 cells.RemoveAt(index);
                 if (cells.Count == 0)
                     cells.Add(new NotebookCell { Kind = CellKind.Code });
@@ -225,11 +232,8 @@ internal sealed partial class NotebookController
                 cells[index].Kind = kind;
                 if (kind != CellKind.Code)
                 {
-                    if (cells[index].Outputs.Count > 0)
-                    {
-                        cells[index].Outputs.Clear();
-                        cells[index].OutputsRevision++;
-                    }
+                    notebook.Waiting.Remove(cells[index]);
+                    notebook.Run.DropCell(cells[index]);
                     cells[index].ExecutionCount = null;
                 }
                 break;
@@ -237,6 +241,9 @@ internal sealed partial class NotebookController
                 yield return McpToolResult.Error($"There's no cell {index + 1} to {action}, the notebook has {cells.Count}.");
                 yield break;
         }
+
+        if (notebook.Waiting.Count == 0 && notebook.Run.Queued.Count == 0)
+            notebook.RunTotal = 0;
 
         notebook.Selected = Math.Clamp(index, 0, cells.Count - 1);
         notebook.Editing = false;
@@ -273,6 +280,7 @@ internal sealed partial class NotebookController
             yield break;
         }
 
+        lastKernelError = null;
         RunCells(notebook, cells);
         float patience = Math.Clamp((float)(arguments.Number("timeout") ?? 120.0), 1.0f, MCP_RUN_PATIENCE);
         long until = System.Environment.TickCount64 + (long)(patience * 1000.0f);
@@ -280,9 +288,11 @@ internal sealed partial class NotebookController
             yield return null;
 
         bool finished = !notebook.Starting && notebook.Waiting.Count == 0 && !cells.Any(notebook.Run.IsQueued);
-        if (notebook.Kernel is null && !finished)
+        if (notebook.Kernel is null or { State: KernelState.Dead })
         {
-            yield return McpToolResult.Error("No kernel came up to run them in, see hex_problems or the status bar.");
+            string error = lastKernelError
+                ?? (!string.IsNullOrWhiteSpace(host.StatusBarMessage) ? host.StatusBarMessage : "No kernel came up to run them in, see hex_problems or the status bar.");
+            yield return McpToolResult.Error(error);
             yield break;
         }
 

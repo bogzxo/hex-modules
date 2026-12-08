@@ -40,8 +40,20 @@ internal sealed partial class NotebookController
             if (!target.EndsWith(".html", StringComparison.OrdinalIgnoreCase) && !target.EndsWith(".htm", StringComparison.OrdinalIgnoreCase))
                 target += ".html";
 
-            BeginHtmlExport(notebook, title, target);
+            ExportNotebookOffline(notebook, title, target);
         });
+    }
+
+    private void ExportNotebookOffline(HexNotebook notebook, string title, string target)
+    {
+        if (htmlExecution is not null || htmlExport is not null || notebook.Starting ||
+            notebook.Waiting.Count > 0 || notebook.Run.Queued.Count > 0 || notebook.Kernel?.State == KernelState.Busy)
+        {
+            Notify(Said("notebook.html_run_busy"), error: true);
+            return;
+        }
+
+        WriteHtmlSnapshot(notebook, title, target);
     }
 
     private void BeginHtmlExport(HexNotebook notebook, string title, string target)
@@ -99,10 +111,16 @@ internal sealed partial class NotebookController
             RunCells(notebook, [cell]);
             return;
         }
-        Notebook now = NotebookSnapshot(notebook.Model);
-        var options = new NotebookHtmlOptions { Title = work.Title, Math = GraphicsRender.MathSvg };
         string target = htmlExportTarget;
         htmlExecution = null;
+        WriteHtmlSnapshot(notebook, work.Title, target);
+    }
+
+    private void WriteHtmlSnapshot(HexNotebook notebook, string title, string target)
+    {
+        Notebook now = NotebookSnapshot(notebook.Model);
+        var options = new NotebookHtmlOptions { Title = title, Math = GraphicsRender.MathSvg };
+        htmlExportTarget = target;
         Say(Said("notebook.html_exporting", ("name", Path.GetFileName(target))));
         htmlExport = Task.Run(() =>
         {

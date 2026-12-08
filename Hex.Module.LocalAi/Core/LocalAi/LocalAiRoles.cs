@@ -23,7 +23,7 @@ internal static class LocalAiRoles
             chat = FromFile(settings, library, config.EditModel!);
             automatic = chat is not null;
         }
-        bool two = predict is not null && chat is not null && !string.Equals(predict.Id, chat.Id, StringComparison.OrdinalIgnoreCase);
+        bool two = predict is not null && chat is not null && !LocalModelLibrary.SameId(predict.Id, chat.Id);
         return new LocalAiRoleModels(predict, chat, two, automatic);
     }
 
@@ -31,7 +31,7 @@ internal static class LocalAiRoles
     private static LocalModel? FromFile(HexSettings settings, LocalModelLibrary library, string file)
     {
         foreach (LocalModel model in library.Models)
-            if (model.Path is { } path && string.Equals(path, file, StringComparison.OrdinalIgnoreCase))
+            if (model.Path is { } path && string.Equals(path, file, PlatformPaths.Comparison))
                 return model;
         LlamaCppModel? catalog = LlamaCppModels.OfFile(file);
         return new LocalModel("file:" + file, catalog?.Title ?? Path.GetFileNameWithoutExtension(file), LocalModelSource.File, file, 0,

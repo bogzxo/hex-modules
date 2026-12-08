@@ -15,6 +15,7 @@ internal sealed partial class NotebookController
     private List<NotebookPicture> previewPictures = [];
     private HexDocument? markdownDocument;
     private int markdownVersion = -1;
+    private Horizon.UI.Skinning.UISkin? markdownSkin;
     private int markdownFitStamp;
     private (HexDocument? Document, int Version, Vector2 Size, float Zoom, Horizon.UI.Skinning.UISkin? Skin, int Stamp) lastMarkdownFit;
     private float markdownDelay;
@@ -75,6 +76,7 @@ internal sealed partial class NotebookController
             foreach (var child in markdownWritten.Children.ToList()) markdownWritten.Remove(child);
             markdownDocument = null;
             markdownVersion = -1;
+            markdownSkin = null;
         }
         if (show && markdownDocument is null)
         {
@@ -89,9 +91,10 @@ internal sealed partial class NotebookController
         ApplyOutputPictureResults();
         if (!MarkdownShown || markdownDocument != document) return;
         int version = document.Editor.Document.Version;
-        if (markdownVersion != version)
+        bool skinChanged = !ReferenceEquals(markdownSkin, compositor.Skin);
+        if (markdownVersion != version || skinChanged)
         {
-            if ((markdownDelay -= dt) > 0) return;
+            if (!skinChanged && (markdownDelay -= dt) > 0) return;
             var old = previewPictures;
             previewPictures = [];
             WriteMarkdown(markdownWritten, document.Editor.Text, "markdown", previewPictures);
@@ -101,6 +104,7 @@ internal sealed partial class NotebookController
                 tools.Strip.Visible = false;
             ReleaseNotebookPictures(old);
             markdownVersion = version;
+            markdownSkin = compositor.Skin;
             markdownDelay = 0.15f;
             markdownFitStamp++;
         }

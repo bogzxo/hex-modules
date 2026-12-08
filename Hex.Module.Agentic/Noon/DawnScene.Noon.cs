@@ -200,7 +200,7 @@ internal sealed partial class AgenticController
 
         // The chat in the middle, the Agents view is put in it as Noon comes up
         // The wheel turned over the margins round the chat's column scrolls the chat, as it would over the column itself
-        noonCenter = noonView.Add(new HexWheelStack { Anchor = Origin.Top, Pivot = Origin.Top, Padding = new UIEdges(10, 10, 10, 8), Spacing = 0, Wheeled = NoonWheeled });
+        noonCenter = noonView.Add(new StackPanel { Anchor = Origin.Top, Pivot = Origin.Top, Padding = new UIEdges(10, 10, 10, 8), Spacing = 0, WheelTarget = NoonWheeled });
         // The tabs over it and the stages other than the chat, the chat's view going in after them as Agentic comes up
         BuildNoonStage();
 
@@ -272,28 +272,32 @@ internal sealed partial class AgenticController
         if (noonView is null)
             return;
 
-        bool square = Square(skin);
+        var tokens = skin.Tokens;
+        bool square = tokens.IsSquare;
         bool flush = HexLooks.Flush(skin, glassy);
-        Vector4 glassEdge = skin.Palette.IsDark ? new Vector4(1.0f, 1.0f, 1.0f, 0.16f) : new Vector4(1.0f, 1.0f, 1.0f, 0.55f);
+        Vector4 glassEdge = tokens.GlassEdge;
+        float tokenInset = tokens.Metrics.CardInset > 0.0f ? tokens.Metrics.CardInset : CARD_INSET;
         UIEdges sidePadding = new(10.0f + inset);
 
-        noonView.Padding = flush ? default : new UIEdges(CARD_INSET);
+        noonView.Padding = flush ? default : new UIEdges(tokenInset);
         foreach (StackPanel side in (ReadOnlySpan<StackPanel>)[noonFleet, noonContext])
         {
+            side.SurfaceRole = flush ? Horizon.UI.Skinning.UISurfaceRole.Panel : Horizon.UI.Skinning.UISurfaceRole.Card;
             side.Inset = inset;
             side.Padding = sidePadding;
             side.Radius = radius;
             side.Color = card;
             side.Glass = glassy ? SideGlass : null;
-            side.Outline = flush ? null : (glassy && !square ? glassEdge : skin.BorderColor);
+            side.Outline = flush ? Vector4.Zero : (glassy && !square ? glassEdge : skin.BorderColor);
             side.Lift = glassy && !flush ? 10.0f : 0.0f;
         }
 
+        noonCenter.SurfaceRole = flush ? Horizon.UI.Skinning.UISurfaceRole.Panel : Horizon.UI.Skinning.UISurfaceRole.Card;
         noonCenter.Inset = inset;
         noonCenter.Radius = radius;
         noonCenter.Color = card;
         noonCenter.Glass = null;
-        noonCenter.Outline = flush ? null : (glassy && !square ? glassEdge with { W = glassEdge.W * 0.8f } : skin.BorderColor);
+        noonCenter.Outline = flush ? Vector4.Zero : (glassy && !square ? glassEdge with { W = glassEdge.W * 0.8f } : skin.BorderColor);
         noonCenter.Lift = glassy && !flush ? 10.0f : 0.0f;
         noonView.Color = card with { W = 0.0f };
         noonFleetScroll.Color = noonContextScroll.Color = card with { W = 0.0f };

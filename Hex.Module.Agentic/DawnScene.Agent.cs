@@ -88,6 +88,7 @@ internal sealed partial class AgenticController
             {
                 // On the device Runs on says: the box holds what was asked, sending it starts the agent there
                 EnsureAgentsPanel();
+                NewAgentChat();
                 agentDraftContext = captured;
                 agentsInput.Text = asked(spot);
                 ShowAgentsPanel();

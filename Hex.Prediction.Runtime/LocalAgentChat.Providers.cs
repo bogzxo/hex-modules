@@ -8,6 +8,8 @@ namespace Hex.Core;
 internal sealed class OpenAiAgentChat(HttpClient server, Uri address, string name, string? key, PredictionTuning tuning, int maxTokens)
     : ServerAgentChat(server, address, name)
 {
+    /// <summary>Asks llama-server to reuse its cached prompt (cache_prompt); false for a server that may refuse the field.</summary>
+    public bool CachePrompt { get; init; }
     protected override async IAsyncEnumerable<AgentDelta> Stream(IReadOnlyList<AgentMessage> messages, IReadOnlyList<ToolSpec> tools, [EnumeratorCancellation] CancellationToken cancel)
     {
         using var message = new HttpRequestMessage(HttpMethod.Post, Api)
@@ -217,13 +219,16 @@ internal sealed class OpenAiAgentChat(HttpClient server, Uri address, string nam
         writer.WriteBoolean("stream", true);
         writer.WriteNumber("max_tokens", maxTokens);
         writer.WriteNumber("temperature", tuning.Temperature);
+        bool llama = CachePrompt || PredictionProviders.IsLocal(Api);
+        if (CachePrompt)
+            writer.WriteBoolean("cache_prompt", true);
         if (tuning.TopP > 0)
             writer.WriteNumber("top_p", tuning.TopP);
-        if (tuning.TopK > 0)
+        if (llama && tuning.TopK > 0)
             writer.WriteNumber("top_k", tuning.TopK);
-        if (tuning.RepeatPenalty > 0)
+        if (llama && tuning.RepeatPenalty > 0)
             writer.WriteNumber("repeat_penalty", tuning.RepeatPenalty);
-        if (tuning.Thinking != PredictionTuning.THINK_MODEL)
+        if (llama && tuning.Thinking != PredictionTuning.THINK_MODEL)
         {
             writer.WriteStartObject("chat_template_kwargs");
             writer.WriteBoolean("enable_thinking", tuning.Thinking != PredictionTuning.THINK_OFF);

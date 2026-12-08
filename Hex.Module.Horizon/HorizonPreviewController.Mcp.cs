@@ -54,6 +54,18 @@ internal sealed partial class HorizonPreviewController
             case "hex_game_screenshot":
                 result = McpGameScreenshot(arguments);
                 return true;
+            case "hex_game_logs":
+                result = McpGameLogs(arguments);
+                return true;
+            case "hex_game_input":
+                result = McpGameInput(arguments);
+                return true;
+            case "hex_game_spawn":
+                result = McpGameSpawn(arguments);
+                return true;
+            case "hex_game_delete":
+                result = McpGameDelete(arguments);
+                return true;
             default:
                 result = Array.Empty<McpToolResult?>();
                 return false;
@@ -368,5 +380,238 @@ internal sealed partial class HorizonPreviewController
         var (winPng, winOutW, winOutH) = cutTask.Result;
         yield return McpToolResult.Image(winPng,
             $"Horizon preview surface {rw}x{rh} (shown {winOutW}x{winOutH}, transport={host.ActiveTransport}{(host.ActiveHdr ? " hdr" : string.Empty)}).");
+    }
+
+    private IEnumerable<McpToolResult?> McpGameLogs(JsonObject arguments)
+    {
+        int most = Math.Clamp(arguments.Integer("most") ?? 100, 1, 500);
+        string? level = arguments.String("level")?.Trim();
+        List<HorizonLogEntry> all = host.SnapshotLogs();
+        IEnumerable<HorizonLogEntry> filtered = string.IsNullOrEmpty(level)
+            ? all
+            : all.Where(entry => entry.Level.Contains(level, StringComparison.OrdinalIgnoreCase));
+        HorizonLogEntry[] tail = [.. filtered.TakeLast(most)];
+        if (tail.Length == 0)
+        {
+            yield return McpToolResult.Text("No matching game logs.");
+            yield break;
+        }
+        var sb = new System.Text.StringBuilder();
+        foreach (HorizonLogEntry entry in tail)
+            sb.Append($"[{entry.Timestamp:HH:mm:ss.fff}] [{entry.Level}] {entry.Message}\n");
+        yield return McpToolResult.Text(sb.ToString().TrimEnd());
+    }
+
+    private IEnumerable<McpToolResult?> McpGameInput(JsonObject arguments)
+    {
+        if (!TryGetActiveBridge(out HorizonBridgeServer? bridge, out string? error))
+        {
+            yield return McpToolResult.Error(error!);
+            yield break;
+        }
+
+        string action = (arguments.String("action") ?? string.Empty).Trim().ToLowerInvariant();
+        Horizon.Input.InputEvent[]? events = BuildGameInputEvents(action, arguments, out string? parseError);
+        if (parseError is not null || events is null || events.Length == 0)
+        {
+            yield return McpToolResult.Error(parseError ?? $"Unsupported action '{action}'.");
+            yield break;
+        }
+
+        if (!bridge!.SendInput(events))
+        {
+            yield return McpToolResult.Error("Failed to enqueue synthetic input on the game bridge.");
+            yield break;
+        }
+
+        yield return McpToolResult.Text($"Sent {action} ({events.Length} input event{(events.Length == 1 ? string.Empty : "s")}) to the running Horizon game.");
+    }
+
+    private IEnumerable<McpToolResult?> McpGameSpawn(JsonObject arguments)
+    {
+        if (!TryGetActiveBridge(out HorizonBridgeServer? bridge, out string? error))
+        {
+            yield return McpToolResult.Error(error!);
+            yield break;
+        }
+
+        string? name = arguments.String("name")?.Trim();
+        if (string.IsNullOrEmpty(name))
+            name = null;
+        long? parentId = arguments["parent_id"] is JsonValue pv && pv.TryGetValue<long>(out long pid) && pid > 0
+            ? pid
+            : arguments.Integer("parent_id") is { } pidInt && pidInt > 0 ? pidInt : null;
+        string? preset = arguments.String("preset")?.Trim();
+
+        Task<HorizonEntityMutationResult> createTask = !string.IsNullOrEmpty(preset)
+            ? bridge!.CreateEntityPresetAsync(parentId, preset, name)
+            : Task.Run(async () =>
+            {
+                JsonObject reply = await bridge!.SendRequestAsync(reqId =>
+                    HorizonBridgeProtocol.CreateEntity(parentId, name, reqId)).ConfigureAwait(false);
+                return HorizonBridgeJsonParsers.ParseEntityMutationResult(reply);
+            });
+        while (!createTask.IsCompleted)
+            yield return null;
+
+        if (!createTask.IsCompletedSuccessfully)
+        {
+            yield return McpToolResult.Error(createTask.Exception?.InnerException?.Message ?? "Failed to spawn entity.");
+            yield break;
+        }
+
+        HorizonEntityMutationResult created = createTask.Result;
+        if (!created.Ok)
+        {
+            yield return McpToolResult.Error(created.Error ?? "Entity creation failed.");
+            yield break;
+        }
+
+        var attached = new JsonArray();
+        string[] components = HorizonBridgeProtocol.ReadStringArray(arguments, "components");
+        foreach (string comp in components)
+        {
+            if (string.IsNullOrWhiteSpace(comp))
+                continue;
+            Task<HorizonEntityMutationResult> addTask = bridge!.AddComponentAsync(created.Id, comp.Trim());
+            while (!addTask.IsCompleted)
+                yield return null;
+            if (addTask.IsCompletedSuccessfully && addTask.Result.Ok)
+            {
+                attached.Add((JsonNode)new JsonObject
+                {
+                    ["type"] = comp.Trim(),
+                    ["id"] = addTask.Result.Id,
+                    ["ok"] = true
+                });
+            }
+            else
+            {
+                attached.Add((JsonNode)new JsonObject
+                {
+                    ["type"] = comp.Trim(),
+                    ["ok"] = false,
+                    ["error"] = addTask.IsCompletedSuccessfully
+                        ? (addTask.Result.Error ?? "Failed to add component.")
+                        : (addTask.Exception?.InnerException?.Message ?? "Failed to add component.")
+                });
+            }
+        }
+
+        var payload = new JsonObject
+        {
+            ["ok"] = true,
+            ["id"] = created.Id,
+            ["name"] = created.Name ?? name ?? string.Empty,
+            ["parentId"] = created.ParentId,
+            ["preset"] = preset ?? "Empty",
+            ["components"] = attached
+        };
+        yield return McpToolResult.Text(payload.ToJsonString(), payload);
+    }
+
+    private IEnumerable<McpToolResult?> McpGameDelete(JsonObject arguments)
+    {
+        if (!TryGetActiveBridge(out HorizonBridgeServer? bridge, out string? error))
+        {
+            yield return McpToolResult.Error(error!);
+            yield break;
+        }
+
+        long id = arguments["id"] is JsonValue idVal && idVal.TryGetValue<long>(out long parsed)
+            ? parsed
+            : arguments.Integer("id") ?? 0;
+        if (id <= 0)
+        {
+            yield return McpToolResult.Error("Entity 'id' must be a positive integer.");
+            yield break;
+        }
+
+        Task<HorizonEntityMutationResult> destroyTask = bridge!.DestroyEntityAsync(id);
+        while (!destroyTask.IsCompleted)
+            yield return null;
+
+        if (!destroyTask.IsCompletedSuccessfully)
+        {
+            yield return McpToolResult.Error(destroyTask.Exception?.InnerException?.Message ?? "Failed to delete entity.");
+            yield break;
+        }
+
+        HorizonEntityMutationResult res = destroyTask.Result;
+        var payload = new JsonObject
+        {
+            ["ok"] = res.Ok,
+            ["id"] = id,
+            ["error"] = res.Error
+        };
+        yield return res.Ok
+            ? McpToolResult.Text(payload.ToJsonString(), payload)
+            : McpToolResult.Error(res.Error ?? $"Failed to delete entity {id}.", payload);
+    }
+
+    internal static Horizon.Input.InputEvent[]? BuildGameInputEvents(string action, JsonObject arguments, out string? error)
+    {
+        error = null;
+        long ts = System.Diagnostics.Stopwatch.GetTimestamp();
+        Vector2 pos = new((float)(arguments.Number("x") ?? 0.0), (float)(arguments.Number("y") ?? 0.0));
+        Horizon.Input.MouseButton button = (arguments.String("button") ?? "left").Trim().ToLowerInvariant() switch
+        {
+            "right" => Horizon.Input.MouseButton.Right,
+            "middle" => Horizon.Input.MouseButton.Middle,
+            _ => Horizon.Input.MouseButton.Left
+        };
+
+        switch (action)
+        {
+            case "key_down":
+            case "key_up":
+            case "key_tap":
+            {
+                string? keyName = arguments.String("key")?.Trim();
+                if (string.IsNullOrEmpty(keyName) || !Enum.TryParse(keyName, ignoreCase: true, out Horizon.Input.Key key))
+                {
+                    error = $"Invalid or missing Horizon.Input.Key '{keyName ?? string.Empty}'.";
+                    return null;
+                }
+                if (action == "key_tap")
+                    return [Horizon.Input.InputEvent.KeyChange(key, down: true), Horizon.Input.InputEvent.KeyChange(key, down: false)];
+                return [Horizon.Input.InputEvent.KeyChange(key, down: action == "key_down")];
+            }
+
+            case "text":
+            {
+                string text = arguments.String("text") ?? string.Empty;
+                if (text.Length == 0)
+                {
+                    error = "text must be non-empty for action='text'.";
+                    return null;
+                }
+                return [Horizon.Input.InputEvent.Typed(text)];
+            }
+
+            case "mouse_move":
+                return [new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.PointerMove, Position = pos, PointerKind = Horizon.Input.PointerKind.Mouse, Timestamp = ts }];
+
+            case "mouse_down":
+                return [new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.PointerDown, Position = pos, Button = button, PointerKind = Horizon.Input.PointerKind.Mouse, Timestamp = ts }];
+
+            case "mouse_up":
+                return [new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.PointerUp, Position = pos, Button = button, PointerKind = Horizon.Input.PointerKind.Mouse, Timestamp = ts }];
+
+            case "click":
+                return
+                [
+                    new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.PointerMove, Position = pos, PointerKind = Horizon.Input.PointerKind.Mouse, Timestamp = ts },
+                    new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.PointerDown, Position = pos, Button = button, PointerKind = Horizon.Input.PointerKind.Mouse, Timestamp = ts },
+                    new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.PointerUp, Position = pos, Button = button, PointerKind = Horizon.Input.PointerKind.Mouse, Timestamp = ts }
+                ];
+
+            case "scroll":
+                return [new Horizon.Input.InputEvent { Kind = Horizon.Input.InputEventKind.Scroll, Position = pos, ScrollY = (float)(arguments.Number("scroll_y") ?? -1.0), Timestamp = ts }];
+
+            default:
+                error = $"Unknown input action '{action}'.";
+                return null;
+        }
     }
 }

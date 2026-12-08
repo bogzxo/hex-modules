@@ -63,27 +63,28 @@ internal static class AiEditModels
             string url = PredictionSettings.ApiUrl(settings);
             // The one Resolve picks: the code model when it chats, else the edit model
             if (DawnScene.ModelChats(settings))
-                Add(new AiEditModel(PredictionProviders.OPENAI, url, config.Alias, key, TitleOf(config.Model), false, thinks));
+                Add(new AiEditModel(PredictionProviders.LLAMACPP, url, config.Alias, null, TitleOf(config.Model), false, thinks));
             else if (config.Router && File.Exists(config.EditModel))
-                Add(new AiEditModel(PredictionProviders.OPENAI, url, config.EditName, key, TitleOf(config.EditModel), true, thinks));
+                Add(new AiEditModel(PredictionProviders.LLAMACPP, url, config.EditName, null, TitleOf(config.EditModel), true, thinks));
             foreach ((string alias, string file) in config.Extras)
                 if (File.Exists(file))
-                    Add(new AiEditModel(PredictionProviders.OPENAI, url, alias, key, TitleOf(file), !string.Equals(alias, config.Alias, StringComparison.Ordinal), thinks));
+                    Add(new AiEditModel(PredictionProviders.LLAMACPP, url, alias, null, TitleOf(file), !string.Equals(alias, config.Alias, StringComparison.Ordinal), thinks));
             return models;
         }
 
         if (provider is PredictionProviders.OLLAMA or PredictionProviders.OPENAI && settings.EditPredictionsApiUrl.Length > 0)
         {
+            string? remoteKey = provider == PredictionProviders.OPENAI ? key : null;
             string code = settings.EditPredictionsModel.Trim();
             string chosen = settings.AiEditModel.Trim();
             if (code.Length > 0 && DawnScene.ModelChats(settings))
-                Add(new AiEditModel(provider, settings.EditPredictionsApiUrl, code, key, code, false, thinks));
+                Add(new AiEditModel(provider, settings.EditPredictionsApiUrl, code, remoteKey, code, false, thinks));
             if (chosen.Length > 0)
-                Add(new AiEditModel(provider, settings.EditPredictionsApiUrl, chosen, key, chosen, !string.Equals(chosen, code, StringComparison.Ordinal), thinks));
+                Add(new AiEditModel(provider, settings.EditPredictionsApiUrl, chosen, remoteKey, chosen, !string.Equals(chosen, code, StringComparison.Ordinal), thinks));
 
             // And the library's Ollama models that can chat (llama.cpp's are the router config's, which lists the library's)
             foreach (LocalModel local in ModelPicker.AgentChoices(LocalModelLibrary.Shared.Models).Where(model => model.Source == LocalModelSource.Ollama))
-                Add(new AiEditModel(provider, settings.EditPredictionsApiUrl, local.Name, key, local.Name, !string.Equals(local.Name, code, StringComparison.Ordinal), thinks));
+                Add(new AiEditModel(provider, settings.EditPredictionsApiUrl, local.Name, remoteKey, local.Name, !string.Equals(local.Name, code, StringComparison.Ordinal), thinks));
         }
         return models;
     }
@@ -175,7 +176,7 @@ internal static class AiEditModels
                     problem = "not_set_up";
                     return null;
                 }
-                return new AiEditModel(PredictionProviders.OPENAI, url, config.EditName, key, roles.TwoModels && roles.Chat is { } chatModel ? chatModel.Name : TitleOf(config.EditModel!), true, thinks);
+                return new AiEditModel(PredictionProviders.LLAMACPP, url, config.EditName, null, roles.TwoModels && roles.Chat is { } chatModel ? chatModel.Name : TitleOf(config.EditModel!), true, thinks);
             }
             // One model does both: the code model, unless the person named a file that isn't there or the code model can't chat
             if (chosen.Length > 0 && settings.LlamaCppEditFileNamed(chosen) is { } named && !File.Exists(named))
@@ -188,7 +189,7 @@ internal static class AiEditModels
                 problem = "no_model";
                 return null;
             }
-            return new AiEditModel(PredictionProviders.OPENAI, url, config.Alias, key, TitleOf(config.Model), false, thinks);
+            return new AiEditModel(PredictionProviders.LLAMACPP, url, config.Alias, null, TitleOf(config.Model), false, thinks);
         }
 
         if (provider is not (PredictionProviders.OLLAMA or PredictionProviders.OPENAI))
@@ -208,7 +209,7 @@ internal static class AiEditModels
             problem = "no_model";
             return null;
         }
-        return new AiEditModel(provider, settings.EditPredictionsApiUrl, model, key, model, !string.Equals(model, code, StringComparison.Ordinal), thinks);
+        return new AiEditModel(provider, settings.EditPredictionsApiUrl, model, provider == PredictionProviders.OPENAI ? key : null, model, !string.Equals(model, code, StringComparison.Ordinal), thinks);
     }
 
     /// <summary>The llama.cpp edit model's file the settings mean, or null when the code model does edits itself.</summary>

@@ -33,7 +33,7 @@ internal sealed partial record LlamaCppPlatform(string Os, string Arch, long Mem
     public static LlamaCppPlatform Detect()
     {
         string os = ThisOs, arch = ThisArch;
-        long memory = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024);
+        long memory = (os == MACOS ? MacosMemoryMiB() : null) ?? (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024));
         LlamaCppGpu? gpu = null;
 
         if (os == MACOS && arch == "arm64")
@@ -44,6 +44,22 @@ internal sealed partial record LlamaCppPlatform(string Os, string Arch, long Mem
         gpu ??= os == WINDOWS ? WindowsGpu() : os == LINUX ? LinuxGpu() : null;
 
         return new LlamaCppPlatform(os, arch, memory, gpu);
+    }
+
+    /// <summary>Total graphics memory in bytes across Windows, macOS, and Linux, 0 when unknown.</summary>
+    public static long DetectVramBytes()
+    {
+        string os = ThisOs, arch = ThisArch;
+        if (os == MACOS && arch == "arm64")
+        {
+            long memMiB = MacosMemoryMiB() ?? (GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024));
+            return (memMiB * 2 / 3) * 1024L * 1024L;
+        }
+        if (Run("nvidia-smi", "--query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits") is { } cards
+            && NvidiaGpu(cards, string.Empty) is { MemoryMiB: > 0 } nvidia)
+            return nvidia.MemoryMiB * 1024L * 1024L;
+        LlamaCppGpu? gpu = os == WINDOWS ? WindowsGpu() : os == LINUX ? LinuxGpu() : null;
+        return (gpu?.MemoryMiB ?? 0) * 1024L * 1024L;
     }
 
     /// <summary>
@@ -80,8 +96,166 @@ internal sealed partial record LlamaCppPlatform(string Os, string Arch, long Mem
         _ => LlamaCppGpu.OTHER,
     };
 
-    // Windows says its adapters through PowerShell; the memory it says stops at 4 GiB, so it's a floor, not the card's own
-    private static LlamaCppGpu? WindowsGpu()
+    private static string VendorOfPciId(uint vendorId) => vendorId switch
+    {
+        0x10DE => LlamaCppGpu.NVIDIA,
+        0x1002 => LlamaCppGpu.AMD,
+        0x8086 => LlamaCppGpu.INTEL,
+        _ => LlamaCppGpu.OTHER,
+    };
+
+    private static LlamaCppGpu? WindowsGpu() => WindowsDxgiGpu() ?? WindowsRegistryGpu() ?? WindowsWmiGpu();
+
+    // DXGI gives exact 64-bit DedicatedVideoMemory (> 4 GiB) without spawning PowerShell
+    private static unsafe LlamaCppGpu? WindowsDxgiGpu()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        nint factory = 0;
+        try
+        {
+            Guid iid = new(0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87);
+            if (CreateDXGIFactory1(&iid, &factory) != 0 || factory == 0)
+                return null;
+
+            LlamaCppGpu? best = null;
+            var enumAdapters1 = (delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)(*(nint**)factory)[12];
+            const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
+            const uint DXGI_ADAPTER_FLAG_SOFTWARE = 2;
+
+            for (uint i = 0; ; i++)
+            {
+                nint adapter = 0;
+                int hr = enumAdapters1(factory, i, &adapter);
+                if (hr == DXGI_ERROR_NOT_FOUND || hr != 0 || adapter == 0)
+                    break;
+                try
+                {
+                    DxgiAdapterDesc1 desc = default;
+                    var getDesc1 = (delegate* unmanaged[Stdcall]<nint, DxgiAdapterDesc1*, int>)(*(nint**)adapter)[10];
+                    if (getDesc1(adapter, &desc) != 0 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+                        continue;
+
+                    ReadOnlySpan<char> span = new(desc.Description, 128);
+                    int nul = span.IndexOf('\0');
+                    string name = (nul >= 0 ? span[..nul] : span).ToString().Trim();
+                    string vendor = VendorOfPciId(desc.VendorId) is { } known && known != LlamaCppGpu.OTHER ? known : VendorOf(name);
+                    if (vendor == LlamaCppGpu.OTHER && name.Contains("Basic", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    long mib = (long)((ulong)desc.DedicatedVideoMemory / (1024 * 1024));
+                    var card = new LlamaCppGpu(vendor, name, mib);
+                    if (best is null || Rank(card) > Rank(best))
+                        best = card;
+                }
+                finally
+                {
+                    ReleaseCom(adapter);
+                }
+            }
+            return best;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (factory != 0)
+                ReleaseCom(factory);
+        }
+    }
+
+    private static unsafe void ReleaseCom(nint instance)
+    {
+        if (instance != 0)
+            ((delegate* unmanaged[Stdcall]<nint, uint>)(*(nint**)instance)[2])(instance);
+    }
+
+    [LibraryImport("dxgi.dll")]
+    private static unsafe partial int CreateDXGIFactory1(Guid* riid, nint* factory);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct DxgiAdapterDesc1
+    {
+        public fixed char Description[128];
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public nuint DedicatedVideoMemory;
+        public nuint DedicatedSystemMemory;
+        public nuint SharedSystemMemory;
+        public uint LuidLow;
+        public int LuidHigh;
+        public uint Flags;
+    }
+
+    // Registry HardwareInformation.qwMemorySize holds 64-bit VRAM size without the 32-bit WMI AdapterRAM cap
+    private static LlamaCppGpu? WindowsRegistryGpu()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        try
+        {
+            using Microsoft.Win32.RegistryKey? displayClass = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+            if (displayClass is null)
+                return null;
+            LlamaCppGpu? best = null;
+            foreach (string sub in displayClass.GetSubKeyNames())
+            {
+                if (sub.Length != 4 || !sub.All(char.IsAsciiDigit))
+                    continue;
+                using Microsoft.Win32.RegistryKey? adapter = displayClass.OpenSubKey(sub);
+                if (adapter is null)
+                    continue;
+                string? name = RegistryString(adapter.GetValue("HardwareInformation.AdapterString"))
+                    ?? RegistryString(adapter.GetValue("DriverDesc"));
+                long? bytes = RegistryBytes(adapter.GetValue("HardwareInformation.qwMemorySize"))
+                    ?? RegistryBytes(adapter.GetValue("HardwareInformation.MemorySize"));
+                if (ParseWindowsRegistryGpu(name, bytes) is { } card && (best is null || Rank(card) > Rank(best)))
+                    best = card;
+            }
+            return best;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            return null;
+        }
+    }
+
+    internal static LlamaCppGpu? ParseWindowsRegistryGpu(string? name, long? memoryBytes)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        string trimmed = name.Trim();
+        string vendor = VendorOf(trimmed);
+        if (vendor == LlamaCppGpu.OTHER && trimmed.Contains("Basic", StringComparison.OrdinalIgnoreCase))
+            return null;
+        long mib = memoryBytes is > 0 ? memoryBytes.Value / (1024 * 1024) : 0;
+        return new LlamaCppGpu(vendor, trimmed, mib);
+    }
+
+    internal static string? RegistryString(object? raw) => raw switch
+    {
+        string text when !string.IsNullOrWhiteSpace(text) => text.TrimEnd('\0').Trim(),
+        byte[] bytes when bytes.Length >= 2 => System.Text.Encoding.Unicode.GetString(bytes).TrimEnd('\0').Trim(),
+        _ => null,
+    };
+
+    internal static long? RegistryBytes(object? raw) => raw switch
+    {
+        long qword when qword > 0 => qword,
+        ulong uqword when uqword > 0 => (long)Math.Min(uqword, long.MaxValue),
+        int dword when dword != 0 => unchecked((uint)dword),
+        uint udword when udword > 0 => udword,
+        byte[] { Length: >= 8 } qbytes => BitConverter.ToInt64(qbytes, 0),
+        byte[] { Length: >= 4 } dbytes => BitConverter.ToUInt32(dbytes, 0),
+        _ => null,
+    };
+
+    // Last-resort WMI fallback when neither DXGI nor registry returns an adapter
+    private static LlamaCppGpu? WindowsWmiGpu()
     {
         string? said = Run("powershell", "-NoProfile -NonInteractive -Command \"Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.AdapterRAM }\"");
         if (said is null)
@@ -101,17 +275,126 @@ internal sealed partial record LlamaCppPlatform(string Os, string Arch, long Mem
         return best;
     }
 
-    // Linux lists its adapters through lspci; their memory isn't said there, rocm-smi says an AMD card's
-    private static LlamaCppGpu? LinuxGpu()
+    private static long? MacosMemoryMiB() => ParseSysctlMemsize(Run("sysctl", "-n hw.memsize"));
+
+    internal static long? ParseSysctlMemsize(string? output)
     {
-        string? said = Run("lspci", string.Empty);
-        if (said is null)
+        if (string.IsNullOrWhiteSpace(output))
             return null;
-        string? line = said.Split('\n').FirstOrDefault(each => each.Contains("VGA", StringComparison.Ordinal) || each.Contains("3D controller", StringComparison.Ordinal));
-        if (line is null)
+        string trimmed = output.Trim();
+        int colon = trimmed.LastIndexOf(':');
+        if (colon >= 0)
+            trimmed = trimmed[(colon + 1)..].Trim();
+        return long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes) && bytes > 0
+            ? bytes / (1024 * 1024)
+            : null;
+    }
+
+    // Linux reads DRM sysfs mem_info_vram_total for AMD/Intel VRAM and pairs it with lspci adapter names
+    private static LlamaCppGpu? LinuxGpu() => LinuxGpuFrom("/sys/class/drm", Run("lspci", string.Empty));
+
+    internal static LlamaCppGpu? LinuxGpuFrom(string drmRoot, string? lspciOutput)
+    {
+        LlamaCppGpu? best = null;
+        if (Directory.Exists(drmRoot))
+        {
+            string[] cards;
+            try { cards = Directory.GetDirectories(drmRoot, "card*"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { cards = []; }
+
+            foreach (string cardDir in cards)
+            {
+                if (!IsDrmCardDirectory(Path.GetFileName(cardDir)))
+                    continue;
+                string deviceDir = Path.Combine(cardDir, "device");
+                string vramPath = Path.Combine(deviceDir, "mem_info_vram_total");
+                if (!File.Exists(vramPath))
+                    continue;
+                string? rawVram = TryReadText(vramPath);
+                if (!long.TryParse(rawVram?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes) || bytes <= 0)
+                    continue;
+                long mib = bytes / (1024 * 1024);
+                string vendor = ParsePciVendor(TryReadText(Path.Combine(deviceDir, "vendor")));
+                string name = LspciNameForVendor(lspciOutput, vendor) ?? vendor switch
+                {
+                    LlamaCppGpu.AMD => "AMD GPU",
+                    LlamaCppGpu.INTEL => "Intel GPU",
+                    LlamaCppGpu.NVIDIA => "NVIDIA GPU",
+                    _ => "GPU",
+                };
+                var card = new LlamaCppGpu(vendor, name, mib);
+                if (best is null || Rank(card) > Rank(best))
+                    best = card;
+            }
+        }
+        return best ?? ParseLspciGpu(lspciOutput);
+    }
+
+    private static bool IsDrmCardDirectory(string name)
+    {
+        if (!name.StartsWith("card", StringComparison.Ordinal) || name.Length <= 4)
+            return false;
+        for (int i = 4; i < name.Length; i++)
+            if (!char.IsAsciiDigit(name[i]))
+                return false;
+        return true;
+    }
+
+    private static string ParsePciVendor(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        "0x1002" => LlamaCppGpu.AMD,
+        "0x10de" => LlamaCppGpu.NVIDIA,
+        "0x8086" => LlamaCppGpu.INTEL,
+        _ => LlamaCppGpu.OTHER,
+    };
+
+    private static string? LspciNameForVendor(string? lspciOutput, string vendor)
+    {
+        if (string.IsNullOrEmpty(lspciOutput))
             return null;
-        string name = line[(line.IndexOf(": ", StringComparison.Ordinal) + 2)..].Trim();
-        return new LlamaCppGpu(VendorOf(name), name, 0);
+        foreach (string line in lspciOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!IsDisplayControllerLine(line))
+                continue;
+            int colon = line.IndexOf(": ", StringComparison.Ordinal);
+            if (colon < 0)
+                continue;
+            string name = line[(colon + 2)..].Trim();
+            if (VendorOf(name) == vendor)
+                return name;
+        }
+        return null;
+    }
+
+    private static LlamaCppGpu? ParseLspciGpu(string? lspciOutput)
+    {
+        if (string.IsNullOrEmpty(lspciOutput))
+            return null;
+        LlamaCppGpu? best = null;
+        foreach (string line in lspciOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!IsDisplayControllerLine(line))
+                continue;
+            int colon = line.IndexOf(": ", StringComparison.Ordinal);
+            if (colon < 0)
+                continue;
+            string name = line[(colon + 2)..].Trim();
+            var card = new LlamaCppGpu(VendorOf(name), name, 0);
+            if (best is null || Rank(card) > Rank(best))
+                best = card;
+        }
+        return best;
+    }
+
+    private static bool IsDisplayControllerLine(string line) =>
+        line.Contains("VGA", StringComparison.Ordinal)
+        || line.Contains("3D controller", StringComparison.Ordinal)
+        || line.Contains("Display controller", StringComparison.Ordinal);
+
+    private static string? TryReadText(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
     // A discrete card before a built-in one

@@ -240,11 +240,7 @@ internal sealed partial class AgenticController
     {
         private readonly AgenticController scene;
 
-        // Whether it's to take the keys once it's on screen, and pick the whole name when it does
-        private bool wantsFocus, selectOnFocus;
-
-        // Whether it had the keys, so their going elsewhere is a click away
-        private bool hadFocus;
+        private bool selectOnFocus;
 
         internal ChatRenameBox(AgenticController scene)
         {
@@ -258,48 +254,39 @@ internal sealed partial class AgenticController
             MaxLength = 200;
             Size = new Vector2(160, CHAT_RENAME_TALL);
             OnSubmitted = _ => scene.EndChatRename(commit: true, refocus: true);
-        }
-
-        /// <summary>Renaming started, the keys taken and all of it picked once it's on a card.</summary>
-        internal void Begin()
-        {
-            wantsFocus = selectOnFocus = true;
-            hadFocus = false;
-        }
-
-        /// <summary>Put on a card made again, the keys taken back without picking what was typed again.</summary>
-        internal void Again() => wantsFocus = Visible;
-
-        protected override bool OnEscape()
-        {
-            scene.EndChatRename(commit: false, refocus: true);
-            return true;
-        }
-
-        protected override void Update(float dt)
-        {
-            base.Update(dt);
-            if (!Visible)
-                return;
-
-            if (wantsFocus && Module is not null)
+            OnFocusGained = () =>
             {
-                wantsFocus = false;
-                Focus();
                 if (selectOnFocus)
                 {
                     selectOnFocus = false;
                     Select(0, Text.Length);
                 }
-            }
-
-            if (IsFocused)
-                hadFocus = true;
-            else if (hadFocus && !wantsFocus)
+            };
+            OnBlur = () =>
             {
-                hadFocus = false;
-                scene.EndChatRename(commit: true, refocus: false);
-            }
+                if (Visible)
+                    scene.EndChatRename(commit: true, refocus: false);
+            };
+        }
+
+        /// <summary>Renaming started, the keys taken and all of it picked once it's on a card.</summary>
+        internal void Begin()
+        {
+            selectOnFocus = true;
+            Focus();
+        }
+
+        /// <summary>Put on a card made again, the keys taken back without picking what was typed again.</summary>
+        internal void Again()
+        {
+            if (Visible)
+                Focus();
+        }
+
+        protected override bool OnEscape()
+        {
+            scene.EndChatRename(commit: false, refocus: true);
+            return true;
         }
     }
 }

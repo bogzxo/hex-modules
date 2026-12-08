@@ -75,6 +75,7 @@ internal sealed partial class HexDesigner : IHexDesignerService
         palette = layout.Get<UIComponent>("palette");
         paletteScroll = layout.Get<ScrollPanel>("palette_scroll");
         treeTitle = layout.Get<Label>("tree_title");
+        stage.DesignerOverlayPainter = PaintDesignerOverlay;
     }
 
     // How many components the layout on screen has, for the status bar

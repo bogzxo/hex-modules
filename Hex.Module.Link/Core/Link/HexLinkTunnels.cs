@@ -54,6 +54,29 @@ internal sealed class HexLinkTunnels(HexLinkSession session, IHexLinkServices se
     /// <summary>How many connections of this machine are being tunnelled to the other end now.</summary>
     public int Using => used.Count;
 
+    /// <summary>How many connections of this machine are being tunnelled for a specific share now.</summary>
+    public int UsingFor(string shareId)
+    {
+        int count = 0;
+        foreach (KeyValuePair<long, Tunnel> entry in used)
+        {
+            if (entry.Value.ShareId == shareId)
+                count++;
+        }
+        return count;
+    }
+
+    /// <summary>Closes active tunnels opened for a specific remote share.</summary>
+    public void CloseUsed(string shareId)
+    {
+        foreach (Tunnel tunnel in used.Values.Where(each => each.ShareId == shareId))
+        {
+            if (Volatile.Read(ref tunnel.Dropped) != 0)
+                continue;
+            _ = Task.Run(() => Abort(tunnel, "sharer", used));
+        }
+    }
+
     private HexLinkDevice Device => session.Connection.Device;
 
     private readonly HashSet<string> refusedAudited = [];

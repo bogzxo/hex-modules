@@ -125,9 +125,8 @@ internal sealed class OllamaProvider(HttpClient http, Uri api, string model) : I
     /// <summary>The tokens a prediction may think with on top of its most, when the settings ask it to think.</summary>
     internal const int THINKING_BUDGET = 1024;
 
-    // Whether the settings ask the model to think, on or a level: its stop sequences are then kept here, not sent, so
-    // that one met while it thinks doesn't end the answer before it starts
-    private bool ThinkingAsked => Tuning.Thinking is not (PredictionTuning.THINK_MODEL or PredictionTuning.THINK_OFF);
+    // Whether the settings explicitly ask the model to think (on, low, medium, high); never THINK_OFF, THINK_MODEL, or empty
+    private bool ThinkingAsked => Tuning.Thinking?.Trim().ToLowerInvariant() is PredictionTuning.THINK_ON or "low" or "medium" or "high";
 
     // A chat format's request: /api/chat, streamed, thinking off, the answer's pieces without what the model thinks.
     // Leaving the loop early disposes the stream, which closes the connection
@@ -149,10 +148,11 @@ internal sealed class OllamaProvider(HttpClient http, Uri api, string model) : I
     {
         // Ollama's think needs the model's template, which a raw prompt doesn't go through
         object? think = request.Suffix is null ? null : await OllamaChat.Think(http, api, model, Tuning.Thinking, cancel).ConfigureAwait(false);
-        bool stopsHere = ThinkingAsked && request.Stop.Length > 0;
+        bool activeThinking = ThinkingAsked && (request.Suffix is null || think is true or string);
+        bool stopsHere = activeThinking && request.Stop.Length > 0;
         using var message = new HttpRequestMessage(HttpMethod.Post, api)
         {
-            Content = PredictionHttp.Json(writer => Body(writer, request, think, stopsHere)),
+            Content = PredictionHttp.Json(writer => Body(writer, request, think, stopsHere, activeThinking)),
         };
         var filter = new ThinkFilter();
         var shown = new System.Text.StringBuilder();
@@ -209,7 +209,7 @@ internal sealed class OllamaProvider(HttpClient http, Uri api, string model) : I
     // {model, prompt, raw, stream, keep_alive, think?, options: {num_predict, temperature, top_p, top_k, num_ctx,
     // repeat_penalty, stop}}, with the suffix and the system prompt when there is a suffix. A raw prompt has no template to
     // put a system prompt or think in. Asked to think, it has a budget to think with besides its most tokens
-    private void Body(Utf8JsonWriter writer, PredictionWireRequest request, object? think, bool stopsHere)
+    private void Body(Utf8JsonWriter writer, PredictionWireRequest request, object? think, bool stopsHere, bool activeThinking)
     {
         writer.WriteStartObject();
         writer.WriteString("model", model);
@@ -233,7 +233,7 @@ internal sealed class OllamaProvider(HttpClient http, Uri api, string model) : I
                 break;
         }
         writer.WriteStartObject("options");
-        writer.WriteNumber("num_predict", request.MaxTokens + (ThinkingAsked ? THINKING_BUDGET : 0));
+        writer.WriteNumber("num_predict", request.MaxTokens + (activeThinking ? THINKING_BUDGET : 0));
         Tuning.WriteOllamaOptions(writer);
         if (request.Stop.Length > 0 && !stopsHere)
         {

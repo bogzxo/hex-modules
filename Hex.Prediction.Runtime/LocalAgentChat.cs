@@ -53,8 +53,11 @@ internal static class AgentChats
             PredictionProviders.OLLAMA => OllamaChat.Url(url) is { } chat
                 ? new OllamaAgentChat(PredictionProviders.Shared, chat, model, tuning, maxTokens, contextTokens)
                 : null,
-            PredictionProviders.OPENAI or PredictionProviders.LLAMACPP => OpenAiChat.Url(url) is { } completions
+            PredictionProviders.OPENAI => OpenAiChat.Url(url) is { } completions
                 ? new OpenAiAgentChat(PredictionProviders.Shared, completions, model, string.IsNullOrWhiteSpace(key) ? null : key, tuning, maxTokens)
+                : null,
+            PredictionProviders.LLAMACPP => OpenAiChat.Url(url) is { } completions
+                ? new OpenAiAgentChat(PredictionProviders.Shared, completions, model, null, tuning, maxTokens) { CachePrompt = true }
                 : null,
             _ => null,
         };

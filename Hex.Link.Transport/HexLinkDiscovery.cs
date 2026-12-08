@@ -56,6 +56,9 @@ internal sealed class HexLinkDiscovery : IDisposable
     // How often a browser asks again once it's settled, and how many it keeps
     private const int BROWSE_EVERY_MS = 60000;
     private const int MOST_FOUND = 64;
+    internal const int MOST_HOSTS = 256;
+    private const int MOST_HOST_ADDRESSES = 16;
+    private const int REFRESH_DEBOUNCE_MS = 250;
 
     private static readonly IPAddress GROUP = IPAddress.Parse("224.0.0.251");
     private static readonly IPEndPoint GROUP_ENDPOINT = new(GROUP, MDNS_PORT);
@@ -71,7 +74,11 @@ internal sealed class HexLinkDiscovery : IDisposable
     private HexLinkAnnouncement? announcing;
     private Timer? browsing;
     private Timer? sweeping;
+    private Timer? refreshing;
     private int browseRound;
+    private int refreshingNow;
+    private bool started;
+    private bool listeningForAddressChanges;
     private bool disposed;
 
     // What's been heard of an instance, each part with when it runs out
@@ -91,6 +98,17 @@ internal sealed class HexLinkDiscovery : IDisposable
     public string? Off { get; private set; }
 
     internal Func<Socket>? SocketFactory { get; init; }
+
+    internal int BindPort { get; init; } = MDNS_PORT;
+
+    internal int HostCount
+    {
+        get
+        {
+            lock (gate)
+                return hosts.Count;
+        }
+    }
 
     /// <summary>What was found changed, on the receiving thread.</summary>
     public Action? Changed { get; set; }
@@ -236,26 +254,84 @@ internal sealed class HexLinkDiscovery : IDisposable
                 }
             }
 
-            if (hosts.Count > 0)
-            {
-                List<string>? lapsed = null;
-                foreach (var (host, entry) in hosts)
-                {
-                    if (entry.Until <= now)
-                        (lapsed ??= []).Add(host);
-                }
-
-                if (lapsed is not null)
-                {
-                    foreach (string host in lapsed)
-                        hosts.Remove(host);
-                }
-            }
+            PruneHosts(now);
         }
 
         if (changed)
             Changed?.Invoke();
     }
+
+    // Schedules a debounced mDNS socket/interface refresh after a network change.
+    public void ScheduleRefresh()
+    {
+        lock (gate)
+        {
+            if (disposed || !started)
+                return;
+            refreshing ??= new Timer(_ => Refresh(), null, Timeout.Infinite, Timeout.Infinite);
+            try
+            {
+                refreshing.Change(REFRESH_DEBOUNCE_MS, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    /// <summary>Rebinds the mDNS socket and rejoins multicast memberships on active interfaces.</summary>
+    public void Refresh()
+    {
+        if (Interlocked.CompareExchange(ref refreshingNow, 1, 0) != 0)
+            return;
+        try
+        {
+            Socket? oldSocket;
+            CancellationTokenSource? oldReceiving;
+            lock (gate)
+            {
+                if (disposed || !started)
+                    return;
+                oldSocket = socket;
+                socket = null;
+                oldReceiving = receiving;
+                receiving = null;
+                Off = null;
+            }
+
+            try { oldReceiving?.Cancel(); } catch (ObjectDisposedException) { }
+            oldReceiving?.Dispose();
+            oldSocket?.Dispose();
+
+            if (!Open())
+                return;
+
+            HexLinkAnnouncement? updated = null;
+            bool isBrowsing;
+            lock (gate)
+            {
+                if (disposed)
+                    return;
+                if (announcing is not null)
+                {
+                    announcing = announcing with { Addresses = [.. interfaces.Where(HexLinkAddresses.IsPrivate)] };
+                    updated = announcing;
+                }
+                isBrowsing = browsing is not null;
+            }
+
+            if (updated is not null)
+                SendAll(Unsolicited(updated, LONG_TTL, SHORT_TTL));
+            if (isBrowsing)
+                SendAll(BROWSE_QUERY);
+        }
+        finally
+        {
+            Volatile.Write(ref refreshingNow, 0);
+        }
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs args) => ScheduleRefresh();
 
     // The socket on 5353 joined to the group, made the first time it's wanted, false (and Off says why) when it can't be
     private bool Open()
@@ -275,7 +351,7 @@ internal sealed class HexLinkDiscovery : IDisposable
                 made = SocketFactory?.Invoke() ?? new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                 // On Unix .NET sets SO_REUSEPORT with this too, which is what lets it sit beside mDNSResponder and Avahi
                 made.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                made.Bind(new IPEndPoint(IPAddress.Any, MDNS_PORT));
+                made.Bind(new IPEndPoint(IPAddress.Any, BindPort));
                 made.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 255);
                 made.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastLoopback, true);
 
@@ -309,6 +385,18 @@ internal sealed class HexLinkDiscovery : IDisposable
             }
 
             socket = made;
+            started = true;
+            if (!listeningForAddressChanges)
+            {
+                try
+                {
+                    NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                    listeningForAddressChanges = true;
+                }
+                catch (Exception e) when (e is NetworkInformationException or PlatformNotSupportedException)
+                {
+                }
+            }
             receiving = new CancellationTokenSource();
             CancellationToken stop = receiving.Token;
             _ = Task.Run(() => Receive(made, stop));
@@ -498,9 +586,20 @@ internal sealed class HexLinkDiscovery : IDisposable
                         continue;
                     }
 
-                    if (!hosts.TryGetValue(record.Name, out var host) || host.Until <= now)
+                    if (hosts.TryGetValue(record.Name, out var host))
+                    {
+                        if (host.Until <= now)
+                            host = ([], until);
+                    }
+                    else
+                    {
+                        PruneHosts(now);
+                        if (hosts.Count >= MOST_HOSTS && !EvictHost())
+                            continue;
                         host = ([], until);
-                    if (!host.Addresses.Contains(record.Address))
+                    }
+
+                    if (!host.Addresses.Contains(record.Address) && host.Addresses.Count < MOST_HOST_ADDRESSES)
                         host.Addresses.Add(record.Address);
                     hosts[record.Name] = (host.Addresses, until > host.Until ? until : host.Until);
                     changed = true;
@@ -510,6 +609,61 @@ internal sealed class HexLinkDiscovery : IDisposable
 
         if (changed)
             Changed?.Invoke();
+    }
+
+    // Under gate
+    private void PruneHosts(DateTime now)
+    {
+        if (hosts.Count == 0)
+            return;
+        List<string>? lapsed = null;
+        foreach (var (host, entry) in hosts)
+        {
+            if (entry.Until <= now)
+                (lapsed ??= []).Add(host);
+        }
+
+        if (lapsed is not null)
+        {
+            foreach (string host in lapsed)
+                hosts.Remove(host);
+        }
+    }
+
+    // Under gate: evict an unreferenced (or earliest-expiring) host entry when at capacity.
+    private bool EvictHost()
+    {
+        string? candidate = null;
+        DateTime earliest = DateTime.MaxValue;
+        string? fallback = null;
+        DateTime fallbackEarliest = DateTime.MaxValue;
+        foreach (var (name, entry) in hosts)
+        {
+            if (entry.Until < fallbackEarliest)
+            {
+                fallbackEarliest = entry.Until;
+                fallback = name;
+            }
+
+            bool referenced = false;
+            foreach (Heard one in heard.Values)
+            {
+                if (string.Equals(one.Host, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    referenced = true;
+                    break;
+                }
+            }
+
+            if (!referenced && entry.Until < earliest)
+            {
+                earliest = entry.Until;
+                candidate = name;
+            }
+        }
+
+        string? victim = candidate ?? fallback;
+        return victim is not null && hosts.Remove(victim);
     }
 
     // The instance a name is of our service, made when it's new and create is true, null when it's another service's or there are too many
@@ -592,6 +746,7 @@ internal sealed class HexLinkDiscovery : IDisposable
     {
         HexLinkAnnouncement? was;
         Socket? made;
+        bool unhookAddressChanges = false;
         lock (gate)
         {
             if (disposed)
@@ -601,7 +756,19 @@ internal sealed class HexLinkDiscovery : IDisposable
             announcing = null;
             browsing?.Dispose();
             sweeping?.Dispose();
-            browsing = sweeping = null;
+            refreshing?.Dispose();
+            browsing = sweeping = refreshing = null;
+            if (listeningForAddressChanges)
+            {
+                listeningForAddressChanges = false;
+                unhookAddressChanges = true;
+            }
+        }
+
+        if (unhookAddressChanges)
+        {
+            try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; }
+            catch (Exception) { }
         }
 
         if (was is not null)

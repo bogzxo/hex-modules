@@ -66,8 +66,8 @@ internal sealed partial class AgenticController
                     Style = "button_flat", Align = Origin.Left, Anchor = Origin.Left, Pivot = Origin.Left, Size = new Vector2(420, 22), LabelScale = 0.13f, Animated = false,
                     OnPressed = () =>
                     {
-                        ShowFace(HexFace.Dawn);
                         Open(path);
+                        SwitchFace(HexFace.Dawn);
                     }
                 });
                 if (CheckpointFor(asked, path) is null)
@@ -101,8 +101,8 @@ internal sealed partial class AgenticController
                 return;
             }
 
-            ShowFace(HexFace.Dawn);
             OpenDiff(path, "checkpoint", Said("noon.changes_diff_title", ("name", Path.GetFileName(path))), GitDiffText.Of(texts.Before, texts.Now), 0);
+            SwitchFace(HexFace.Dawn);
         }, quiet: true);
     }
 

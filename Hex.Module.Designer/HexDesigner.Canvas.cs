@@ -18,8 +18,8 @@ internal sealed partial class HexDesigner
     // The edges of the layout, and of the screen it's previewed on when that's another shape
     private static readonly Vector4 FrameColor = new(0.38f, 0.62f, 1.0f, 0.9f);
 
-    // Screens a layout can be made for, the usual suspects
-    private static readonly Vector2[] Designs = [new(1600, 900), new(1920, 1080), new(1280, 720), new(2560, 1080), new(1080, 1920)];
+    // Screens a layout can be made for: desktop, ultrawide, tablet, phone
+    private static readonly Vector2[] Designs = [new(1600, 900), new(1920, 1080), new(1280, 720), new(2560, 1080), new(768, 1024), new(390, 844), new(1080, 1920)];
 
     // Shapes of screen to try a layout out on: its own, and the ones that break layouts made for 16:9
     private static readonly (string Menu, string Notice, float Aspect)[] Previews =
@@ -49,8 +49,10 @@ internal sealed partial class HexDesigner
     // Maximum automatic zoom-to-fit scale on initial open so compact HUDs open comfortably readable without over-zooming tiny controls
     private const float MAX_INITIAL_FIT_SCALE = 1.25f;
 
-    // Dragging the canvas about with the middle button, or space and the left one
+    // Dragging the canvas about with the middle button, Space+left, or Hand Pan tool
     private bool panning;
+    private bool middleWasDown;
+    internal bool handPanMode;
     private Vector2 panLast;
 
     /// <summary>Keeps <see cref="componentCount"/> synchronized even before the Design sidebar tree is opened.</summary>
@@ -149,11 +151,18 @@ internal sealed partial class HexDesigner
     /// Helper method to put the layout in the canvas: the preview screen fitted into it, then zoomed and panned however
     /// it's been, and cut off at the edges of the canvas.
     /// </summary>
+    internal static UIRect EffectiveCanvasArea(UIRect canvasBounds, float splitWidth) =>
+        splitWidth > 0.0f
+            ? new UIRect(canvasBounds.Min, new Vector2(MathF.Max(canvasBounds.Min.X, canvasBounds.Max.X - splitWidth), canvasBounds.Max.Y))
+            : canvasBounds;
+
+    private UIRect CanvasDesignArea() => EffectiveCanvasArea(canvas.Bounds, ActiveSplitCodeWidth(canvas.Bounds));
+
     internal void PlaceCanvas()
     {
         SyncComponentCount();
 
-        UIRect area = canvas.Bounds;
+        UIRect area = CanvasDesignArea();
         if (!canvas.Visible || area.IsEmpty)
             return;
 
@@ -178,13 +187,15 @@ internal sealed partial class HexDesigner
 
         // In the units of the editor's layout, the UI scales the two of them together
         var module = document.Module;
+        module.Interactive = LivePreviewMode;
         module.Viewport = screen;
         module.Scale = new Vector2(scale);
         module.Position = area.Center - frameRect.Center * scale + canvasPan;
         module.Clip = new UIRect((area.Min - module.Position) / scale, (area.Max - module.Position) / scale);
         // The look's accent, the one colour that says where you are, not a blue of the designer's own beside it
-        module.FrameColor = compositor.Skin?.Palette.Accent is { } accent ? accent with { W = 0.9f } : FrameColor;
-        module.FrameBackground = compositor.Skin?.Palette.Raised;
+        module.FrameColor = compositor.Skin?.Tokens.ResolveInk(Horizon.UI.Skinning.UIInkRole.Accent) is { } accent ? accent with { W = 0.9f } : FrameColor;
+        module.FrameBackground = compositor.Skin?.Tokens.ResolveSurface(Horizon.UI.Skinning.UISurfaceRole.Raised).Fill;
+        UpdateCanvasHud();
     }
 
     internal static Vector2 ResizeCanvasPan(Vector2 pan, float before, float after) =>
@@ -206,9 +217,10 @@ internal sealed partial class HexDesigner
         float after = before / canvasZoom * zoom;
 
         // What's under the point stays under it: the layout moves the other way as it grows
+        UIRect area = CanvasDesignArea();
         Vector2 focus = (fitTarget ?? PreviewScreen()).Center;
         Vector2 local = (around - module.Position) / before;
-        canvasPan = around - canvas.Bounds.Center + (focus - local) * after;
+        canvasPan = around - area.Center + (focus - local) * after;
         canvasZoom = zoom;
 
         context.Notices.Say(context.Strings.Said("designer_canvas.zoomed_to", ("percent", (after * 100.0f / compositor.Scale).ToString("0"))));
@@ -216,9 +228,10 @@ internal sealed partial class HexDesigner
 
     internal void ZoomToFit()
     {
-        if (!canvas.Bounds.IsEmpty && (fitTarget is not null || fitDocument != document))
+        UIRect area = CanvasDesignArea();
+        if (!area.IsEmpty && (fitTarget is not null || fitDocument != document))
         {
-            fitTarget = ComputeContentFitTarget(canvas.Bounds, PreviewScreen());
+            fitTarget = ComputeContentFitTarget(area, PreviewScreen());
             fitDocument = document;
             previousCanvasFit = 0.0f;
         }
@@ -231,7 +244,7 @@ internal sealed partial class HexDesigner
     internal void ZoomToActualSize()
     {
         // A unit of the layout a unit of the editor, which is a pixel at the editor's own scale of 1
-        float fit = CanvasFit(canvas.Bounds, fitTarget ?? PreviewScreen());
+        float fit = CanvasFit(CanvasDesignArea(), fitTarget ?? PreviewScreen());
         canvasZoom = fit > 0.0f ? 1.0f / fit : 1.0f;
         canvasPan = Vector2.Zero;
         context.Notices.Say(context.Strings.Said("designer_canvas.actual_size"));
@@ -259,13 +272,20 @@ internal sealed partial class HexDesigner
             ZoomCanvas(Horizon.Input.PreciseScroll.PinchFactor(mouse.Magnify), inChrome);
     }
 
-    /// <summary>Pans the canvas with the middle button or Space and the left button. True while panning.</summary>
+    /// <summary>Pans the canvas with the middle button, Space+left drag, or Hand Pan mode. True while panning.</summary>
     private bool UpdateCanvasPan(Vector2 inChrome, bool overCanvas, bool pressed)
     {
         var mouse = window.Mouse;
         var keyboard = context.Keyboard;
-        bool spaceDrag = keyboard.IsDown(Key.Space) && compositor.Focus is null && stage.Focus is null;
-        bool held = mouse.IsDown(MouseButton.Middle) || (spaceDrag && compositor.Pointer.Down);
+        bool middleDown = mouse.IsDown(MouseButton.Middle);
+        bool middlePressed = middleDown && !middleWasDown;
+        middleWasDown = middleDown;
+
+        bool spaceDrag = keyboard.IsDown(Key.Space)
+            && compositor.Focus is not (TextBox or CodeEditor or NumberBox)
+            && stage.Focus is not (TextBox or CodeEditor or NumberBox);
+        bool leftPan = (spaceDrag || handPanMode) && compositor.Pointer.Down;
+        bool held = middleDown || leftPan;
 
         if (panning)
         {
@@ -275,12 +295,17 @@ internal sealed partial class HexDesigner
                 return false;
             }
 
-            canvasPan += inChrome - panLast;
-            panLast = inChrome;
+            Vector2 delta = inChrome - panLast;
+            if (delta != Vector2.Zero)
+            {
+                canvasPan += delta;
+                panLast = inChrome;
+                context.Redraw();
+            }
             return true;
         }
 
-        if (overCanvas && held && (mouse.WasPressed(MouseButton.Middle) || pressed))
+        if (overCanvas && held && (middlePressed || pressed || (spaceDrag && !dragging)))
         {
             panning = true;
             panLast = inChrome;
@@ -385,6 +410,6 @@ internal sealed partial class HexDesigner
     }
 
     /// <summary>The canvas a step closer, or further, round its middle.</summary>
-    internal void ZoomCanvasIn() => ZoomCanvas(ZOOM_STEP * ZOOM_STEP, canvas.Bounds.Center);
-    internal void ZoomCanvasOut() => ZoomCanvas(1.0f / (ZOOM_STEP * ZOOM_STEP), canvas.Bounds.Center);
+    internal void ZoomCanvasIn() => ZoomCanvas(ZOOM_STEP * ZOOM_STEP, CanvasDesignArea().Center);
+    internal void ZoomCanvasOut() => ZoomCanvas(1.0f / (ZOOM_STEP * ZOOM_STEP), CanvasDesignArea().Center);
 }

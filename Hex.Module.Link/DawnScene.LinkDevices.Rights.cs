@@ -16,8 +16,8 @@ internal sealed partial class LinkController
         _ => "custom"
     };
 
-    // Rights a preset leaves as they are: autocomplete and shared ports are ticked on their own
-    private const HexLinkRights LINK_EXTRAS = HexLinkRights.Predict | HexLinkRights.Ports | HexLinkRights.Ai;
+    // Rights a preset leaves as they are: autocomplete, shared ports, AI models, and agent management (when Steer is granted)
+    private const HexLinkRights LINK_EXTRAS = HexLinkRights.Predict | HexLinkRights.Ports | HexLinkRights.Ai | HexLinkRights.Manage;
 
     // Whether the choices behind Change are open in the invite or pairing dialog, shut again for each new dialog
     private bool linkGrantChoicesOpen;
@@ -49,12 +49,20 @@ internal sealed partial class LinkController
         _ => HexLinkRights.None
     };
 
+    internal static HexLinkRights LinkPresetApply(HexLinkPreset choice, HexLinkRights current, bool inviting, bool agentsTick)
+    {
+        HexLinkRights extras = LINK_EXTRAS | (agentsTick ? HexLinkRights.Steer : HexLinkRights.None);
+        HexLinkRights baseRights = choice is HexLinkPreset.Custom ? current & ~extras : LinkPresetRights(choice, inviting);
+        HexLinkRights next = baseRights | (current & extras);
+        if ((next & HexLinkRights.Steer) == 0)
+            next &= ~HexLinkRights.Manage;
+        return next;
+    }
+
     private ToggleButton[] LinkGrantControls(StackPanel column, HexLinkPreset preset, HexLinkRights rights,
         Action<HexLinkPreset, HexLinkRights> changed, bool showBoth = false, HexLinkRights? hostOffer = null, bool allowNone = false,
         string? partnerName = null, HexLinkRights? requested = null, bool collapse = false, bool agentsTick = false)
     {
-        // In an invite using the AI agents is a tick beside the other extras, kept whichever preset is picked
-        HexLinkRights extras = LINK_EXTRAS | (agentsTick ? HexLinkRights.Steer : HexLinkRights.None);
         // One plain sentence of what is allowed; with collapse the choices behind it open with Change
         Label summary = column.Add(new Label { TextScale = LINK_TEXT, Wrap = true, Align = Origin.TopLeft, Fill = UIFill.Horizontal });
         StackPanel detail = column;
@@ -82,17 +90,14 @@ internal sealed partial class LinkController
         // Stacked, one under the other: side by side their labels ran into the next switch
         StackPanel custom = column.Add(new StackPanel { Spacing = 4, Fill = UIFill.Horizontal });
         StackPanel predict = column.Add(new StackPanel { Spacing = 4, Fill = UIFill.Horizontal });
-        ToggleButton[] toggles = new ToggleButton[6];
-        HexLinkRights[] kinds = [HexLinkRights.View, HexLinkRights.Steer, HexLinkRights.Edit, HexLinkRights.Predict, HexLinkRights.Ports, HexLinkRights.Ai];
+        ToggleButton[] toggles = new ToggleButton[7];
+        HexLinkRights[] kinds = [HexLinkRights.View, HexLinkRights.Steer, HexLinkRights.Edit, HexLinkRights.Predict, HexLinkRights.Ports, HexLinkRights.Ai, HexLinkRights.Manage];
         Button[] buttons = new Button[4];
         foreach (HexLinkPreset choice in (ReadOnlySpan<HexLinkPreset>)[HexLinkPreset.Collaborator, HexLinkPreset.Worker, HexLinkPreset.Viewer, HexLinkPreset.Custom])
         {
             string key = LinkPresetKey(choice);
             Button button = LinkButton(Said(key), string.Empty, () =>
-            {
-                HexLinkRights baseRights = choice is HexLinkPreset.Custom ? rights & ~extras : LinkPresetRights(choice, inviting: hostOffer is null);
-                Refresh(choice, baseRights | (rights & extras));
-            });
+                Refresh(choice, LinkPresetApply(choice, rights, inviting: hostOffer is null, agentsTick)));
             button.Tooltip = Said(key + "_tip");
             buttons[(int)choice] = (choice is HexLinkPreset.Viewer or HexLinkPreset.Custom ? secondary : presets).Add(button);
         }
@@ -102,9 +107,13 @@ internal sealed partial class LinkController
             HexLinkRights kind = kinds[index];
             string name = HexLinkTrust.RightsNames(kind).First();
             bool isPredict = kind is HexLinkRights.Predict or HexLinkRights.Ports or HexLinkRights.Ai || agentsTick && kind == HexLinkRights.Steer;
-            ToggleButton toggle = (isPredict ? predict : custom).Add(new ToggleButton(Said("link.right_title_" + name), false)
+            string title = kind == HexLinkRights.Manage ? "Manage agents" : Said("link.right_title_" + name);
+            string means = kind == HexLinkRights.Manage
+                ? "Stop, restart, rename, close, and delete agents this device did not start. Needs Use my AI agents."
+                : Said("link.right_means_" + name);
+            ToggleButton toggle = (isPredict ? predict : custom).Add(new ToggleButton(title, false)
             {
-                Anchor = Origin.Left, Pivot = Origin.Left, LabelScale = LINK_TEXT, Tooltip = Said("link.right_means_" + name)
+                Anchor = Origin.Left, Pivot = Origin.Left, LabelScale = LINK_TEXT, Tooltip = means
             });
             // Only AI completions ride along with a preset; ports and Serve AI make it a custom set
             toggle.OnPressed = () => Refresh(kind == HexLinkRights.Predict || agentsTick && kind == HexLinkRights.Steer ? preset : HexLinkPreset.Custom, LinkRightsToggled(rights, kind, toggle.State));

@@ -9,8 +9,19 @@ internal sealed partial class LinkController
         IReadOnlyList<HexLinkEndpoint> remembered, HexLinkEndpoint? lastLinked = null) =>
         known.PreferredRoute is { } chosen ? [chosen] : LinkDeviceRoutes(known, nearby, remembered, lastLinked);
 
+    internal enum LinkRouteRank { Lan = 0, Vpn = 1, Network = 2 }
+
+    internal static LinkRouteRank LinkRouteKind(string host)
+    {
+        if (IPAddress.TryParse(host, out IPAddress? ip))
+            return LinkIsVpn(ip) ? LinkRouteRank.Vpn
+                : HexLinkAddresses.IsPrivate(ip) ? LinkRouteRank.Lan
+                : LinkRouteRank.Network;
+        return LinkRouteRank.Network;
+    }
+
     // The endpoint that last linked first, whether it's a LAN address or a VPN one (it worked, and each one tried before
-    // it that doesn't costs a wait), then the rest with the LAN's before the VPN's
+    // it that doesn't costs a wait), then the rest with LAN before VPN, and public IP / DNS hostnames after private routes.
     private static HexLinkEndpoint[] LinkDeviceRoutes(HexLinkKnown known, IReadOnlyList<HexLinkNearby> nearby,
         IReadOnlyList<HexLinkEndpoint> remembered, HexLinkEndpoint? lastLinked = null)
     {
@@ -20,13 +31,11 @@ internal sealed partial class LinkController
             endpoints = endpoints.Append(chosen);
         if (lastLinked is { } worked)
             endpoints = endpoints.Append(worked);
-        return [.. endpoints.Distinct().OrderBy(route => route != lastLinked).ThenBy(route => LinkRouteIsVpn(route.Host))];
+        return [.. endpoints.Distinct().OrderBy(route => route != lastLinked).ThenBy(route => LinkRouteKind(route.Host))];
     }
 
     private HexLinkEndpoint[] LinkDeviceRoutes(HexLinkKnown known) =>
         LinkDeviceRoutes(known, LinkNearby, linkRedial.Addresses(known.Device.Id), linkRedial.LastLinked(known.Device.Id));
-
-    private static bool LinkRouteIsVpn(string address) => IPAddress.TryParse(address, out IPAddress? ip) && LinkIsVpn(ip);
 
     private static string LinkRouteAddress(HexLinkEndpoint route) =>
         route.Host.Contains(':') ? $"[{route.Host}]:{route.Port}" : $"{route.Host}:{route.Port}";
@@ -38,10 +47,15 @@ internal sealed partial class LinkController
         menu.Add(new MenuItem { Label = reconnect.Title, Submenu = reconnect, Icon = "plug", IsEnabled = () => LinkOn });
         reconnect.Add(Said("link.devices_route_auto"), () => LinkChooseRoute(id, null))
             .IsChecked = () => linkTrust?.Find(id)?.PreferredRoute is null;
-        foreach (var group in LinkDeviceRoutes(known).GroupBy(route => LinkRouteIsVpn(route.Host)))
+        foreach (var group in LinkDeviceRoutes(known).GroupBy(route => LinkRouteKind(route.Host)))
         {
             reconnect.AddSeparator();
-            string label = Said(group.Key ? "link.devices_route_vpn" : "link.devices_route_lan");
+            string label = Said(group.Key switch
+            {
+                LinkRouteRank.Vpn => "link.devices_route_vpn",
+                LinkRouteRank.Lan => "link.devices_route_lan",
+                _ => "link.devices_route_network"
+            });
             foreach (HexLinkEndpoint route in group)
                 reconnect.Add($"{label} · {LinkRouteAddress(route)}", () => LinkChooseRoute(id, route))
                     .IsChecked = () => linkTrust?.Find(id)?.PreferredRoute == route;

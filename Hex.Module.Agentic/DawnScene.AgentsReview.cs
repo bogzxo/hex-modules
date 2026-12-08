@@ -26,6 +26,8 @@ internal sealed partial class AgenticController
     // The chats whose summary has its files listed
     private readonly HashSet<int> reviewOpen = [];
 
+    private Action<int>? reviewChangedHandler;
+
     private void BuildAgentReview()
     {
         commands.Add("Agents/open", Said("agents_review.review_changes"), ReviewAgentChanges, icon: "diff");
@@ -33,10 +35,24 @@ internal sealed partial class AgenticController
         commands.Add("Agents/open", Said("agents_review.accept_all"), () => SettleAgentChanges(accept: true), icon: "check").IsVisible = () => true;
         commands.Add("Agents/open", Said("agents_review.reject_all"), () => SettleAgentChanges(accept: false), icon: "close").IsVisible = () => true;
         commands.Add("Agents/open", Said("agents_review.undo_reject"), UndoAgentReject, icon: "discard").IsVisible = () => true;
-        HexAgentReviews.Shared.Changed += _ => tabsDirty = true;
+        if (reviewChangedHandler is null)
+        {
+            reviewChangedHandler = _ => tabsDirty = true;
+            HexAgentReviews.Shared.Changed += reviewChangedHandler;
+        }
 
         // A call told after it ran has the disk's file after the edit, git's is the nearest to how it was
         HexAgentReviews.Shared.LateBaseline = path => git.RepositoryFor(path) is { } repository ? repository.AtCommit(path, "HEAD") : null;
+    }
+
+    private void DisposeAgentReview()
+    {
+        if (reviewChangedHandler is not null)
+        {
+            HexAgentReviews.Shared.Changed -= reviewChangedHandler;
+            reviewChangedHandler = null;
+        }
+        HexAgentReviews.Shared.LateBaseline = null;
     }
 
     /// <summary>A chat gone, what it was to be reviewed against with it and its review tab closed.</summary>

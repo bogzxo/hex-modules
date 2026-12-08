@@ -124,7 +124,7 @@ internal sealed partial class AgenticController
             Anchor = Origin.Bottom, Pivot = Origin.Bottom, Fill = UIFill.Horizontal, Size = new Vector2(0, CONTEXT_BAR), Position = new Vector2(0, CONTEXT_BAR_FOOT),
             Padding = new UIEdges(10, 0, 10, 0), Color = Vector4.Zero, Visible = false
         });
-        var context = contextRow.Add(new HexShareBar { Fill = UIFill.Both, Track = (skin?.Palette.Track ?? new Vector4(0, 0, 0, 0.35f)) with { W = 0.5f } });
+        var context = contextRow.Add(new Meter { Fill = UIFill.Both, TrackColor = (skin?.Palette.Track ?? new Vector4(0, 0, 0, 0.35f)) with { W = 0.5f } });
 
         if (closable)
         {
@@ -169,7 +169,7 @@ internal sealed partial class AgenticController
                 agentBadge.Colour = currentTint;
                 if (railPanel is not null)
                     railPanel.Color = (currentSkin?.Tokens.ResolveInk(UIInkRole.Warning) ?? currentSkin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)) with { W = 0.9f };
-                context.Track = (currentSkin?.Palette.Track ?? new Vector4(0, 0, 0, 0.35f)) with { W = 0.5f };
+                context.TrackColor = (currentSkin?.Palette.Track ?? new Vector4(0, 0, 0, 0.35f)) with { W = 0.5f };
                 from.Dim = false;
                 from.InkRole = remote is not null ? UIInkRole.Default : UIInkRole.Muted;
                 from.Color = currentRemoteDim;
@@ -292,8 +292,8 @@ internal sealed partial class AgenticController
             if (known)
             {
                 float share = Math.Clamp((float)chat.ContextUsed / chat.ContextLimit, 0.0f, 1.0f);
-                context.Share = share;
-                context.Colour = ContextColour(share);
+                context.Value = share;
+                context.Color = ContextColour(share);
                 contextRow.Tooltip = Said("noon.context_of", ("used", Count(chat.ContextUsed)), ("limit", Count(chat.ContextLimit)), ("share", (share * 100).ToString("0", CultureInfo.InvariantCulture)));
             }
         }
@@ -377,38 +377,21 @@ internal sealed partial class AgenticController
     // time for the same system
     private static Vector4 AgentTint(string agent, UISkin? skin)
     {
-        bool lightSurface = skin?.Palette.LightField == true;
+        bool lightSurface = skin?.Tokens.IsLight == true;
         IReadOnlyList<HexAgentProfile> all = HexAgentProfiles.All;
         for (int i = 0; i < all.Count; i++)
         {
             if (all[i].Id != agent)
                 continue;
             string? said = lightSurface ? all[i].ColourOnLight ?? all[i].Colour : all[i].Colour;
-            if (said is { Length: > 0 } && ColorPicker.FromHex(said) is { } own)
-                return EnsureAgentBadgeContrast(own with { W = 1.0f }, lightSurface);
+            if (UIPalette.TryParseHex(said, out Vector4 own))
+                return UIPalette.EnsureBadgeContrast(own with { W = 1.0f }, lightSurface);
             break;
         }
 
-        Vector4[] tints =
-        [
-            skin?.Palette.Accent ?? new Vector4(0.85f, 0.42f, 0.3f, 1.0f),
-            (skin?.Palette.Selection ?? new Vector4(0.38f, 0.62f, 1.0f, 1.0f)) with { W = 1.0f },
-            skin?.Palette.Success ?? new Vector4(0.36f, 0.85f, 0.45f, 1.0f),
-            skin?.Palette.Warning ?? new Vector4(1.0f, 0.78f, 0.3f, 1.0f)
-        ];
-        int hash = 0;
-        foreach (char c in agent)
-            hash = hash * 31 + c;
-        return EnsureAgentBadgeContrast(tints[Math.Abs(hash) % tints.Length], lightSurface);
+        return UIPalette.Identity(agent, skin);
     }
 
-    internal static Vector4 EnsureAgentBadgeContrast(Vector4 tint, bool lightSurface)
-    {
-        float lum = 0.2126f * tint.X + 0.7152f * tint.Y + 0.0722f * tint.Z;
-        if (!lightSurface && lum < 0.34f)
-            return Vector4.Lerp(tint, new Vector4(0.86f, 0.90f, 0.96f, 1.0f), 0.62f) with { W = 1.0f };
-        if (lightSurface && lum > 0.42f)
-            return Vector4.Lerp(tint, new Vector4(0.16f, 0.18f, 0.24f, 1.0f), 0.50f) with { W = 1.0f };
-        return tint with { W = 1.0f };
-    }
+    internal static Vector4 EnsureAgentBadgeContrast(Vector4 tint, bool lightSurface) =>
+        UIPalette.EnsureBadgeContrast(tint, lightSurface);
 }

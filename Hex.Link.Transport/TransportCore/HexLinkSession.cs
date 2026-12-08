@@ -177,8 +177,12 @@ internal sealed partial class HexLinkSession : IDisposable
     }
 
     /// <summary>Waits for notification delivery. Use on a synchronous producer that owns the ordering of its stream.</summary>
-    public bool Tell(string method, JsonObject? parameters = null) =>
-        TellAsync(method, parameters).AsTask().GetAwaiter().GetResult();
+    public bool Tell(string method, JsonObject? parameters = null)
+    {
+        if (SynchronizationContext.Current is not null)
+            return Task.Run(() => TellAsync(method, parameters).AsTask()).GetAwaiter().GetResult();
+        return TellAsync(method, parameters).AsTask().GetAwaiter().GetResult();
+    }
 
     /// <summary>Waits for send capacity and writes a notification without losing it when the writer is busy.</summary>
     public async ValueTask<bool> TellAsync(string method, JsonObject? parameters = null, CancellationToken cancel = default)
@@ -192,7 +196,7 @@ internal sealed partial class HexLinkSession : IDisposable
         CancellationToken stop = limit?.Token ?? closing.Token;
         try
         {
-            return await SendAsync(Message(method, parameters), IsControl(method), stop);
+            return await SendAsync(Message(method, parameters), IsControl(method), stop).ConfigureAwait(false);
         }
         catch (Exception) when (IsClosed && !cancel.IsCancellationRequested)
         {

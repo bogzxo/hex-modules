@@ -21,11 +21,15 @@ internal sealed partial class HexLinkTransport
         }
     }
 
-    private bool IsKnownSource(IPAddress from)
+    private static IPAddress NormalizeSource(IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+    internal bool IsKnownSource(IPAddress from)
     {
+        IPAddress normalized = NormalizeSource(from);
         try
         {
-            return trust.Known.Any(known => IPAddress.TryParse(known.Address, out IPAddress? at) && at.Equals(from));
+            return trust.Known.Any(known => IPAddress.TryParse(known.Address, out IPAddress? at) && NormalizeSource(at).Equals(normalized));
         }
         catch (InvalidOperationException)
         {
@@ -35,6 +39,7 @@ internal sealed partial class HexLinkTransport
 
     private bool TakeHandshake(IPAddress from, bool global, out string? refusal)
     {
+        from = NormalizeSource(from);
         lock (sourceGate)
         {
             if (handshakesDisposed)
@@ -66,6 +71,7 @@ internal sealed partial class HexLinkTransport
 
     private void ReleaseHandshake(IPAddress from, bool global)
     {
+        from = NormalizeSource(from);
         lock (sourceGate)
         {
             if (handshakesBySource.TryGetValue(from, out int held) && held > 1)

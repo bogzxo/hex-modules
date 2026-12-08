@@ -171,7 +171,11 @@ internal sealed partial class LlamaCppServer : IDisposable
             if (Superseded(mine))
                 return false;
             if (await Launch(config, root, mine, cancel).ConfigureAwait(false) is not { } launched)
-                return State == LlamaCppServerState.Ready && Config == config;
+            {
+                lock (gate)
+                    return mine == tries && State == LlamaCppServerState.Ready
+                        && Config is { } active && (active == config || (Adopted && active with { Alias = config.Alias } == config));
+            }
             (started, waiting) = launched;
         }
         finally

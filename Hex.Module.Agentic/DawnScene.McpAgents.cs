@@ -29,11 +29,11 @@ internal sealed partial class AgenticController
     [
         new(new McpTool("hex_agent_list", "List agents and chats",
             "The agent systems that can be started (their ids and the models they offer) and the chats of Hex's Agents panel, each with its id, name, agent, model, state (running, done, failed, stopped), which chat started it, and the plan step it is doing with the files its open steps name. Says which chat you are when you're one.",
-            McpSchema.Empty()), AgentsList),
+            McpSchema.Object([("format", McpSchema.OneOf("Output format, text by default or json for structuredContent.", "text", "json"))])), AgentsList),
         new(new McpTool("hex_agent_spawn", "Start a background agent",
             "Start another agent in the background on a task of its own, scouting, research, a review, a part of the work, of any agent system and model listed by hex_agent_list. It's a chat of the Agents panel under yours, runs on its own while you go on, and has Hex's tools too. Give it everything it needs to know, it doesn't see your conversation. Its last message is what you get back. Returns its id at once, hex_agent_wait waits for it.",
             McpSchema.Object([
-                ("worktree", McpSchema.OneOf("Live workspace or a private worktree.", "live", "private")),
+                ("worktree", McpSchema.OneOf("Live workspace, Link private worktree, or isolated local git worktree (works without Link).", "live", "private", "local")),
                 ("folder", McpSchema.String("Shared folder for a private worktree.")),
                 ("repositories", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Additional shared repository paths to open in a private worktree." }),
                 ("prompt", McpSchema.String("What it's to do, complete in itself.")),
@@ -51,6 +51,11 @@ internal sealed partial class AgenticController
                         ["deny"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } }
                     }
                 }),
+                ("permission_preset", McpSchema.OneOf("Portable permission preset translated cleanly for Claude Code, Antigravity, Codex, and Local.", "read_only", "workspace_edit", "full_shell")),
+                ("toolsets", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Optional MCP toolset allow-list for a lean worker (e.g. [\"core\", \"lsp\"]). Core is always included." }),
+                ("scope_paths", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Optional workspace-relative file or glob patterns owned by this worker (e.g. [\"Hex.Core/Link/**\"])." }),
+                ("enforce_scope", McpSchema.Flag("When true with scope_paths, reject MCP file-write calls outside scope_paths.")),
+                ("fallback_models", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Optional ordered fallback model IDs used by hex_agent_recover or on 429 rate-limit exhaustion." }),
                 ("approvals", McpSchema.OneOf("Who answers what it asks leave to do beyond its rules. you (the default) get each as a question to answer with hex_agent_approve, the person can answer on its card either way, person leaves them to the person alone.", "you", "person"))], "prompt")),
             AgentSpawn),
         AgentApproveTool(),
@@ -60,7 +65,9 @@ internal sealed partial class AgenticController
                 ("ids", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "integer" }, ["description"] = "The chats to wait for, those you started that are running by default." }),
                 ("mode", McpSchema.OneOf("all (the default) or any.", "all", "any")),
                 ("messages", McpSchema.Flag("Wake on any message, true by default. False: only the person, instructions and blockers wake the wait.")),
-                ("timeout", McpSchema.Number($"Seconds, {AGENTS_WAIT} by default, {AGENTS_WAIT_MOST} at the most."))])),
+                ("timeout", McpSchema.Number($"Seconds, {AGENTS_WAIT} by default, {AGENTS_WAIT_MOST} at the most.")),
+                ("full_reply", McpSchema.Flag("Return up to 30000 characters per finished worker instead of 6000.")),
+                ("format", McpSchema.OneOf("Output format, text by default or json for structuredContent.", "text", "json"))])),
             null, RunAway: AgentWait),
         new(new McpTool("hex_agent_read", "Read an agent's chat",
             "What a chat's agent said in its last turn and its state. full lists the whole chat, what was asked, said and every tool called, the latest kept when it's long.",
@@ -92,12 +99,94 @@ internal sealed partial class AgenticController
             McpSchema.Object([
                 ("id", McpSchema.Integer("The chat.")),
                 ("clear", McpSchema.Flag("Keep the chat, emptied, rather than deleting it.")),
-                ("confirm", McpSchema.Flag("Over Hex Link, yes to delete the chat, which can't be undone."))], "id")), AgentClose)
+                ("confirm", McpSchema.Flag("Over Hex Link, yes to delete the chat, which can't be undone."))], "id")), AgentClose),
+        new(new McpTool("hex_agent_recover", "Recover a failed or rate-limited agent",
+            "Recover an agent chat after a 400 INVALID_ARGUMENT, context overflow, or 429 rate-limit error. compact_resume resets the corrupted backend session and resumes in a fresh session with a compacted summary of its plan and progress. fallback_model switches to the next configured fallback model (or an explicit model) and resumes.",
+            McpSchema.Object([
+                ("id", McpSchema.Integer("The chat to recover.")),
+                ("action", McpSchema.OneOf("Recovery action.", "compact_resume", "fallback_model")),
+                ("model", McpSchema.String("Optional explicit fallback model ID for fallback_model.")),
+                ("note", McpSchema.String("Optional extra instruction appended when resuming."))], "id", "action")), AgentRecover),
+        new(new McpTool("hex_agent_spawn_many", "Spawn a parallel fleet of agents",
+            "Start multiple background agents in a single call with shared defaults (agent, model, permission_preset, toolsets, worktree, fallback_models) and per-task prompt/name/scope_paths overrides. Returns all spawned chat IDs.",
+            McpSchema.Object([
+                ("tasks", new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = McpSchema.Object([
+                        ("prompt", McpSchema.String("Task prompt, complete in itself.")),
+                        ("name", McpSchema.String("Short worker name.")),
+                        ("agent", McpSchema.String("Optional agent override.")),
+                        ("model", McpSchema.String("Optional model override.")),
+                        ("worktree", McpSchema.OneOf("Optional worktree mode override.", "live", "private", "local")),
+                        ("toolsets", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } }),
+                        ("scope_paths", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } }),
+                        ("enforce_scope", McpSchema.Flag("Enforce scope_paths on writes."))], "prompt")
+                }),
+                ("agent", McpSchema.String("Default agent system ID for all tasks.")),
+                ("model", McpSchema.String("Default model ID for all tasks.")),
+                ("permission_preset", McpSchema.OneOf("Default portable permission preset.", "read_only", "workspace_edit", "full_shell")),
+                ("worktree", McpSchema.OneOf("Default worktree mode for all tasks.", "live", "private", "local")),
+                ("toolsets", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } }),
+                ("fallback_models", new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } })], "tasks")), AgentSpawnMany),
+        new(new McpTool("hex_agent_diff", "Inspect an agent worker's file diff",
+            "Show changed files and unified diff produced by a background agent (full git diff for local worktree workers, or tracked write calls for live workers).",
+            McpSchema.Object([
+                ("id", McpSchema.Integer("The worker chat ID.")),
+                ("max_chars", McpSchema.Integer("Maximum diff characters, 16000 by default."))], "id"), ReadOnly: true), AgentDiff, Timeout: 60.0f),
+        new(new McpTool("hex_agent_merge", "Merge a local-worktree agent's changes back into the workspace",
+            "Apply tracked diffs (via git apply --3way) and copy new untracked files from a local-worktree agent back into the source repository without creating merge commits, optionally removing the temporary worktree and branch.",
+            McpSchema.Object([
+                ("id", McpSchema.Integer("The local-worktree worker chat ID.")),
+                ("cleanup", McpSchema.Flag("Remove the temporary local worktree and branch after a clean merge, true by default."))], "id")), AgentMerge, Timeout: 120.0f)
     ];
 
     /// <summary>The chat a call came from, when it's an agent of the panel's.</summary>
 
     private HexAgentChat? ChatById(int id) => hub.ChatById(id);
+
+    internal int? ResolveChatTag(string? tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag))
+            return null;
+        string trimmed = tag.Trim();
+        int colon = trimmed.IndexOf(':');
+        if (colon >= 0)
+        {
+            string key = trimmed[(colon + 1)..].Trim();
+            if (key.Length > 0)
+            {
+                HexAgentChat? byKey = agentChats.FirstOrDefault(chat => string.Equals(chat.Key, key, StringComparison.OrdinalIgnoreCase));
+                if (byKey is not null)
+                    return byKey.Id;
+            }
+            string idPart = trimmed[..colon].Trim();
+            if (int.TryParse(idPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) && ChatById(id) is not null)
+                return id;
+            return null;
+        }
+        return int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int plain) && plain > 0 ? plain : null;
+    }
+
+    internal IReadOnlySet<string>? ToolsetsForChat(int caller) => ChatById(caller)?.Toolsets;
+
+    internal string? ScopeViolationFor(int caller, string toolName, JsonObject arguments)
+    {
+        if (!HexMcpToolGroups.IsWriteTool(toolName))
+            return null;
+        if (ChatById(caller) is not { EnforceScope: true, ScopePaths.Count: > 0 } chat)
+            return null;
+
+        string? rawPath = arguments.String("path");
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return null;
+
+        string relative = HexSearch.RelativeTo(explorer.workspace.Folders, rawPath);
+        if (chat.ScopePaths.Any(pattern => HexAgentPlan.MatchesClaim(relative, pattern) || HexAgentPlan.MatchesClaim(rawPath, pattern)))
+            return null;
+
+        return $"Blocked {toolName} on '{relative}': outside this worker's enforced scope ({string.Join(", ", chat.ScopePaths)}).";
+    }
 
     // A chat's state in a word
     private static string StateWord(HexAgentChat chat) => HexAgentHub.StateWord(chat);
@@ -209,6 +298,34 @@ internal sealed partial class AgenticController
         foreach (HexHubRow status in agentStatuses.Values.OrderBy(status => status.Id))
             said.Append(StatusLine(status)).Append(PlanLine(status.Chat)).Append('\n');
         said.Append(LinkAgentClaimFiles(args));
+        if (string.Equals(args.String("format"), "json", StringComparison.OrdinalIgnoreCase))
+        {
+            var chatsJson = new JsonArray();
+            foreach (HexHubRow status in agentStatuses.Values.OrderBy(status => status.Id))
+            {
+                var row = new JsonObject
+                {
+                    ["id"] = status.Id,
+                    ["name"] = status.Shown,
+                    ["agent"] = status.Agent,
+                    ["model"] = status.Model ?? string.Empty,
+                    ["state"] = status.State,
+                    ["seconds"] = status.Seconds,
+                    ["cost"] = status.Cost,
+                    ["error_kind"] = status.Chat.LastErrorKind.ToString()
+                };
+                if (status.Parent is { } p) row["parent"] = p;
+                if (status.Chat.LocalWorktreePath is { } wt) row["local_worktree"] = wt;
+                chatsJson.Add((JsonNode)row);
+            }
+            var structured = new JsonObject
+            {
+                ["caller"] = CallerOf(args),
+                ["chats"] = chatsJson
+            };
+            yield return McpToolResult.Text(structured.ToJsonString(), structured);
+            yield break;
+        }
         yield return McpToolResult.Text(said.ToString().TrimEnd());
     }
 
@@ -332,12 +449,74 @@ internal sealed partial class AgenticController
             yield return McpToolResult.Error(wrong!);
             yield break;
         }
+        if (args.String("permission_preset") is { Length: > 0 } preset)
+            ApplyPermissionPreset(agent, preset, chat);
 
-        string? invalid = LinkPrivateAgentRequest(args, out var prepare);
-        if (invalid is not null)
+        if (args["toolsets"] is JsonArray toolsetArray && toolsetArray.Count > 0)
         {
-            yield return McpToolResult.Error(invalid);
-            yield break;
+            var groups = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "core" };
+            foreach (JsonValue value in toolsetArray.OfType<JsonValue>())
+            {
+                string group = HexMcpToolGroups.Normalize(value.ToString());
+                if (!HexMcpToolGroups.IsKnown(group))
+                {
+                    agentChatsMade--;
+                    yield return McpToolResult.Error($"Unknown toolset '{group}'. Valid groups: {string.Join(", ", HexMcpToolGroups.All)}.");
+                    yield break;
+                }
+                groups.Add(group);
+            }
+            chat.Toolsets = groups;
+        }
+
+        if (HexAgentPlan.FilesOf(args["scope_paths"]) is { Count: > 0 } scopePaths)
+        {
+            chat.ScopePaths = scopePaths;
+            chat.EnforceScope = args.Flag("enforce_scope");
+        }
+        if (args["fallback_models"] is JsonArray fallbacks && fallbacks.Count > 0)
+        {
+            List<string> chain = [.. fallbacks.OfType<JsonValue>().Select(v => v.ToString().Trim()).Where(m => m.Length > 0).Distinct(StringComparer.Ordinal)];
+            if (chain.Count > 0)
+                chat.FallbackModels = chain;
+        }
+
+        string? worktreeMode = args.String("worktree")?.Trim().ToLowerInvariant();
+        LinkPrivateAgentStart? prepare = null;
+        if (worktreeMode == "local" || (worktreeMode == "private" && !LinkOn))
+        {
+            string sourceFolder = args.String("folder") is { Length: > 0 } f
+                ? f
+                : explorer.workspace.Folders.FirstOrDefault() ?? Directory.GetCurrentDirectory();
+            string wtRoot = Path.Combine(Hex.Core.HexData.Agents, "worktrees", $"chat-{chat.Id}-{chat.Key[..8]}");
+            string wtBranch = $"hex-agent-{chat.Id}-{chat.Key[..8]}";
+            Task<(string? Repo, string? Error)> makingWt = Task.Run(() =>
+            {
+                string? err = Hex.Core.Git.HexLocalWorktrees.Create(sourceFolder, wtRoot, wtBranch, out string? repo);
+                return (repo, err);
+            });
+            while (!makingWt.IsCompleted)
+                yield return null;
+            var (wtRepo, wtErr) = makingWt.GetAwaiter().GetResult();
+            if (wtErr is not null || wtRepo is null)
+            {
+                agentChatsMade--;
+                yield return McpToolResult.Error($"Could not create local git worktree: {wtErr ?? "not a git repository"}");
+                yield break;
+            }
+            chat.LocalWorktreePath = wtRoot;
+            chat.LocalWorktreeSourceRepo = wtRepo;
+            chat.LocalWorktreeBranch = wtBranch;
+        }
+        else
+        {
+            string? invalid = LinkPrivateAgentRequest(args, out prepare);
+            if (invalid is not null)
+            {
+                agentChatsMade--;
+                yield return McpToolResult.Error(invalid);
+                yield break;
+            }
         }
         agentChats.Add(chat);
 
@@ -347,7 +526,9 @@ internal sealed partial class AgenticController
             + "You can talk to it as you both work. hex_agent_message tells it what you find as soon as it matters, asks it what you need or says you're blocked, "
             + "and its instructions, answers and what the other agents it started have found reach you as you work or in hex_agent_inbox, look between steps. hex_agent_list shows who else is working with you.]\n\n"
             + prompt;
-        if (prepare is not null)
+        if (chat.LocalWorktreePath is not null)
+            told = $"[You are running in an isolated local git worktree at {chat.LocalWorktreePath} (branch {chat.LocalWorktreeBranch}). Edit, build, and test freely here; your coordinator will inspect and merge with hex_agent_diff/hex_agent_merge.]\n\n" + told;
+        else if (prepare is not null)
             told = "[This agent runs in a private worktree. Hex file tools open a missing private repository as needed. Before using shell tools in an unopened repository, call hex_link_publish with action materialize and its relative path.]\n\n" + told;
         StartAgent(chat, run.Extension, run.Run, told, prompt, prepare: prepare);
         if (remoteCall is not null)
@@ -358,7 +539,9 @@ internal sealed partial class AgenticController
             && !models.Choices.Any(choice => string.Equals(choice.Value, picked, StringComparison.OrdinalIgnoreCase))
             ? $" {picked} isn't one {profile.Name} lists, it's passed on as it is."
             : string.Empty;
-        string preparing = prepare is null ? "" : " Preparing its private worktree; the agent runs when it is ready.";
+        string preparing = chat.LocalWorktreePath is not null
+            ? $" Running in isolated local worktree ({chat.LocalWorktreePath})."
+            : prepare is null ? "" : " Preparing its private worktree; the agent runs when it is ready.";
         yield return McpToolResult.Text($"Started #{chat.Id}{(name is null ? string.Empty : $" \"{name}\"")} with {profile.Name}{(picked is not null ? " " + picked : string.Empty)}.{unlisted}{preparing} hex_agent_wait waits for it.");
     }
 }

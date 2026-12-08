@@ -15,8 +15,8 @@ namespace Hex.Module.Notebooks;
 // interrupts the kernel and 0 0 restarts it
 internal sealed partial class NotebookController
 {
-    // The notebook on screen, for a command that does nothing without one
-    private bool HasNotebook => NotebookShown && notebookShown!.Unreadable is null;
+    // The notebook on screen, for a command that does nothing without one (strictly scoped to Dawn's Notebook surface)
+    private bool HasNotebook => Context.Window.InDawnNotebook && NotebookShown && notebookShown!.Unreadable is null;
 
     /// <summary>A new notebook, saved where it's asked to be and opened on its one empty code cell.</summary>
     private void NewNotebook()
@@ -28,10 +28,11 @@ internal sealed partial class NotebookController
                 path += ".ipynb";
             // The kernel it'll run with said in it from the start, as Jupyter's new notebooks have. Saved before a cell
             // ran, it said nothing about what it was for
+            List<string> folders = [Path.GetDirectoryName(Path.GetFullPath(path))!, .. KernelWorkspaceFolders()];
             InBackground("notebook", () =>
             {
                 Notebook made = Notebook.Empty();
-                if (KernelSpecs.For(KernelSpecs.Find(), null, "python") is { } spec)
+                if (KernelSpecs.For(KernelSpecs.Find(folders), null, "python") is { } spec)
                     made.UseKernel(spec, []);
                 File.WriteAllText(path, NotebookFile.Write(made));
                 return path;
@@ -49,7 +50,7 @@ internal sealed partial class NotebookController
     private void AddNotebookCommands(DawnModuleUi ui)
     {
         ui.Command("File/new/make", Said("notebook.new"), NewNotebook, icon: "notebook");
-        ui.ShowMenuWhen("Notebook", () => NotebookShown);
+        ui.ShowMenuWhen("Notebook", () => Context.Window.InDawnNotebook);
         ui.DeclareSubmenu("Notebook/kernel", "kernel", Said("notebook.pick_kernel_title"), "server-process", "run", "pick");
 
         void Add(string where, string label, Action<HexNotebook> picked, string key = "", string icon = "", UIKeyUse use = UIKeyUse.Bound, Func<HexNotebook, bool>? can = null)

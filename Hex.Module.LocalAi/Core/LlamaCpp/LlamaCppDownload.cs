@@ -156,6 +156,7 @@ internal static class LlamaCppDownload
         using FileStream file = System.IO.File.OpenRead(archive);
         using var gzip = new GZipStream(file, CompressionMode.Decompress);
         using var tar = new TarReader(gzip);
+        var pendingLinks = new List<(string Destination, string Target)>();
         while (tar.GetNextEntry() is { } entry)
         {
             string to = Inside(root, entry.Name);
@@ -170,12 +171,36 @@ internal static class LlamaCppDownload
                     break;
                 case TarEntryType.SymbolicLink or TarEntryType.HardLink:
                     // A library's versioned names (libllama.so -> libllama.so.1) are made as copies, never as links out
-                    string target = Inside(root, Path.Combine(Path.GetDirectoryName(entry.Name) ?? string.Empty, entry.LinkName));
-                    Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                    if (System.IO.File.Exists(target))
-                        System.IO.File.Copy(target, to, overwrite: true);
+                    string link = entry.LinkName.Replace('\\', '/');
+                    if (string.IsNullOrWhiteSpace(link))
+                        break;
+                    if (link.StartsWith('/') || Path.IsPathRooted(link))
+                        throw new InvalidDataException($"the archive has a link outside its folder ({entry.Name} -> {entry.LinkName}), it wasn't unpacked");
+                    string target = entry.EntryType == TarEntryType.SymbolicLink
+                        ? EnsureInside(root, Path.GetFullPath(Path.Combine(Path.GetDirectoryName(to)!, link)), $"{entry.Name} -> {entry.LinkName}")
+                        : Inside(root, link);
+                    pendingLinks.Add((to, target));
                     break;
             }
+        }
+
+        // Resolve deferred links after all regular files exist (handles forward-ordered and chained shared-lib symlinks)
+        while (pendingLinks.Count > 0)
+        {
+            bool copied = false;
+            for (int i = pendingLinks.Count - 1; i >= 0; i--)
+            {
+                (string to, string target) = pendingLinks[i];
+                if (System.IO.File.Exists(target))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                    System.IO.File.Copy(target, to, overwrite: true);
+                    pendingLinks.RemoveAt(i);
+                    copied = true;
+                }
+            }
+            if (!copied)
+                break;
         }
     }
 
@@ -183,10 +208,15 @@ internal static class LlamaCppDownload
     private static string Inside(string root, string name)
     {
         string to = Path.GetFullPath(Path.Combine(root, name.Replace('\\', '/').TrimStart('/')));
+        return EnsureInside(root, to, name);
+    }
+
+    private static string EnsureInside(string root, string fullPath, string label)
+    {
         string within = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
-        if (!to.StartsWith(within, PlatformPaths.Comparison) && !string.Equals(to, root, PlatformPaths.Comparison))
-            throw new InvalidDataException($"the archive has a file outside its folder ({name}), it wasn't unpacked");
-        return to;
+        if (!fullPath.StartsWith(within, PlatformPaths.Comparison) && !string.Equals(fullPath, root, PlatformPaths.Comparison))
+            throw new InvalidDataException($"the archive has a file outside its folder ({label}), it wasn't unpacked");
+        return fullPath;
     }
 
     /// <summary>

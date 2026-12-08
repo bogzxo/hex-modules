@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 using Hex.Core.Photos;
 
@@ -17,12 +18,32 @@ internal sealed partial class PhotoScene
     // Decodes held back until the picture asked for is up, see TakeDecoded
     private readonly List<(PhotoJob Job, PhotoDecoded Decoded)> held = [];
 
+    private const int MAX_DECODE_RETRIES = 3;
+
+    // Known full-resolution GPU byte weights per path (from decoded Facts or uploaded textures)
+    private readonly Dictionary<string, long> knownFullBytes = new(PhotoFolder.PathComparer);
+
+    // Bounded exponential backoff state for transient mid-write decode errors
+    private readonly Dictionary<string, (int Attempts, long RetryAt)> decodeRetries = new(PhotoFolder.PathComparer);
+
+    // Current priority order [current, ...neighbours] for budget checks on GPU upload completion
+    private List<string> priorityOrder = [];
+
     // A picture opened (from the command line or the pipe) and not up yet: nothing else is decoded or made a texture meanwhile
     private bool opening;
     private bool settingsWatched;
 
     // Whether a key has a texture, or one on its way
     private bool Had(PhotoCacheKey key) => textures.Contains(key) || uploading.Contains(key);
+
+    private long? CachedTextureBytes(PhotoCacheKey key) =>
+        textures.TryPeek(key, out PhotoTexture? texture) ? texture.Bytes : null;
+
+    private bool IsWaitingRetry(string path) =>
+        decodeRetries.TryGetValue(path, out var retry) && retry.RetryAt > 0;
+
+    private bool IsBlocked(string path) =>
+        problems.ContainsKey(path) || IsWaitingRetry(path) || deletingPaths.Contains(path);
 
     private void ClearHeld()
     {
@@ -49,52 +70,50 @@ internal sealed partial class PhotoScene
 
     /// <summary>
     /// Says to the loader what to decode now, in order: the picture shown as a quick look (unless it's had all of it
-    /// already), all of it, then the neighbours whole, so a walk to one is a texture swapped. The textures of anything
-    /// else are let go of, the cache's budget letting go of the neighbours of a folder of huge ones first.
+    /// already), all of it, then the neighbours within budget, so a walk to one is a texture swapped. Untouched cached
+    /// entries stay in LRU until <see cref="TEXTURE_BUDGET"/> requires eviction.
     /// </summary>
     private void Want()
     {
         wanted.Clear();
         if (folder?.Current is not { } current)
         {
+            priorityOrder = [];
             loader.Clear();
             textures.Keep(_ => false);
+            thumbs.Keep(_ => false);
             return;
         }
 
-        List<PhotoJob> jobs = [];
         PhotoFit whole = PhotoFit.Whole(MaxSide);
         // The first picture's first look was asked for before there was a window, at the screen's size: the same job,
         // or it would be thrown away and decoded again for a few pixels' difference
         PhotoFit quick = !firstShown && options.FirstFit is { } first && PhotoFolder.PathComparer.Equals(current, Path.GetFullPath(options.Picture)) ? first : WindowFit();
-        PhotoCacheKey currentFull = Key(current, PhotoQuality.Full);
-        PhotoCacheKey currentQuick = Key(current, PhotoQuality.Fit);
-        wanted.Add(currentFull);
-        wanted.Add(currentQuick);
-        if (!problems.ContainsKey(current) && !Had(currentFull))
-        {
-            if (!Had(currentQuick))
-                jobs.Add(new PhotoJob(current, PhotoQuality.Fit, quick));
-            jobs.Add(new PhotoJob(current, PhotoQuality.Full, whole));
-        }
 
-        // Nothing but the picture asked for until it's up, its neighbours and the strip's pictures don't share the CPU with it
         bool up = !opening;
-        foreach (int index in up ? folder.Around(AHEAD, BEHIND) : [])
-        {
-            string neighbour = folder.Files[index];
-            PhotoCacheKey key = Key(neighbour, PhotoQuality.Full);
-            wanted.Add(key);
-            if (!problems.ContainsKey(neighbour) && !Had(key))
-                jobs.Add(new PhotoJob(neighbour, PhotoQuality.Full, whole));
-        }
+        PhotoWantPlan plan = PhotoBudget.PlanWant(
+            folder,
+            TEXTURE_BUDGET,
+            quick,
+            whole,
+            AHEAD,
+            BEHIND,
+            up,
+            IsBlocked,
+            CachedTextureBytes,
+            uploading.Contains,
+            path => knownFullBytes.TryGetValue(path, out long bytes) ? bytes : null);
 
-        WantFrames(current, jobs);
+        foreach (PhotoCacheKey key in plan.Wanted)
+            wanted.Add(key);
+        priorityOrder = plan.PriorityOrder;
+
+        WantFrames(current, plan.Jobs);
         if (up)
-            WantThumbs(jobs);
-        loader.Want(jobs);
-        // The quick look goes once its picture is had whole
-        textures.Keep(key => wanted.Contains(key) && !(key.Quality == PhotoQuality.Fit && textures.Contains(new PhotoCacheKey(key.Path, PhotoQuality.Full))));
+            WantThumbs(plan.Jobs);
+        loader.Want(plan.Jobs);
+        // The quick look goes once its picture is had whole; untouched entries remain for genuine LRU eviction
+        textures.Keep(key => PhotoBudget.ShouldKeepTexture(key, textures.Contains));
     }
 
     private void TakeScanned()
@@ -125,6 +144,21 @@ internal sealed partial class PhotoScene
                 // A small picture that couldn't be made is the strip's grey cell, the picture itself says why
                 if (job.Quality == PhotoQuality.Thumb)
                     continue;
+                if (File.Exists(job.Path))
+                {
+                    decodeRetries.TryGetValue(job.Path, out var retryState);
+                    if (retryState.Attempts < MAX_DECODE_RETRIES)
+                    {
+                        int nextAttempts = retryState.Attempts + 1;
+                        long delayMs = 150L << (nextAttempts - 1);
+                        long retryAt = Stopwatch.GetTimestamp() + (long)(delayMs * (Stopwatch.Frequency / 1000.0));
+                        decodeRetries[job.Path] = (nextAttempts, retryAt);
+                        Engine.WindowManager.RequestTickIn(delayMs / 1000.0f);
+                        continue;
+                    }
+                }
+
+                decodeRetries.Remove(job.Path);
                 problems[job.Path] = result.Problem ?? string.Empty;
                 Log.Warning($"[Photos] {Path.GetFileName(job.Path)} couldn't be read, {result.Problem}");
                 if (folder?.Current is { } current && PhotoFolder.PathComparer.Equals(current, job.Path))
@@ -138,11 +172,16 @@ internal sealed partial class PhotoScene
                 continue;
             }
 
+            decodeRetries.Remove(job.Path);
+            problems.Remove(job.Path);
+            if (job.Quality is PhotoQuality.Fit or PhotoQuality.Full)
+                knownFullBytes[job.Path] = PhotoBudget.EstimateFullBytes(decoded.Facts, MaxSide);
+
             // A first look that came out whole is the whole picture, nothing more to decode for it
             if (job.Quality == PhotoQuality.Fit && decoded.Full)
                 job = job with { Quality = PhotoQuality.Full };
             PhotoCacheKey key = Key(job.Path, job.Quality);
-            if (!wanted.Contains(key) || !uploading.Add(key))
+            if (!PhotoBudget.IsWantedKey(wanted, key) || !uploading.Add(key))
                 continue;
 
             // Until the picture asked for is up, only its quick look goes to the GPU: the whole of it (a 12 MP texture and
@@ -169,7 +208,7 @@ internal sealed partial class PhotoScene
         {
             var (job, decoded) = held[i];
             PhotoCacheKey key = Key(job.Path, job.Quality);
-            if (wanted.Contains(key))
+            if (PhotoBudget.IsWantedKey(wanted, key))
                 gpu!.Upload(job, decoded, settings.PhotosSmooth);
             else
                 uploading.Remove(key);
@@ -184,17 +223,86 @@ internal sealed partial class PhotoScene
         {
             PhotoCacheKey key = Key(made.Job.Path, made.Job.Quality);
             uploading.Remove(key);
-            PhotoCache<PhotoCacheKey, PhotoTexture> into = made.Job.Quality == PhotoQuality.Thumb ? thumbs : textures;
-            if (!wanted.Contains(key) || into.Contains(key))
+            if (key.Quality == PhotoQuality.Thumb)
+            {
+                if (!wanted.Contains(key) || thumbs.Contains(key))
+                {
+                    Retire(made);
+                    continue;
+                }
+                thumbs.Put(key, made);
+                any = true;
+                continue;
+            }
+
+            if (key.Quality == PhotoQuality.Full)
+                knownFullBytes[made.Job.Path] = made.Bytes;
+
+            if (!PhotoBudget.IsWantedKey(wanted, key) || textures.Contains(key))
             {
                 Retire(made);
                 continue;
             }
-            into.Put(key, made);
+
+            string? current = folder?.Current;
+            if (!PhotoBudget.CanFitNeighbour(
+                    current,
+                    made.Job.Path,
+                    made.Bytes,
+                    priorityOrder,
+                    TEXTURE_BUDGET,
+                    CachedTextureBytes,
+                    path => knownFullBytes.TryGetValue(path, out long bytes) ? bytes : null))
+            {
+                Retire(made);
+                continue;
+            }
+
+            if (key.Quality == PhotoQuality.Full)
+                textures.Remove(Key(made.Job.Path, PhotoQuality.Fit));
+
+            if (current is not null && !PhotoFolder.PathComparer.Equals(current, made.Job.Path))
+            {
+                textures.TryGet(Key(current, PhotoQuality.Full), out _);
+                textures.TryGet(Key(current, PhotoQuality.Fit), out _);
+            }
+
+            textures.Put(key, made);
             any = true;
         }
         if (any)
             Want();
+    }
+
+    private void UpdateDecodeRetries()
+    {
+        if (decodeRetries.Count == 0)
+            return;
+
+        long now = Stopwatch.GetTimestamp();
+        bool retryReady = false;
+        float soonestSeconds = float.MaxValue;
+        foreach (var (path, entry) in decodeRetries.ToArray())
+        {
+            if (entry.RetryAt <= 0)
+                continue;
+            if (now >= entry.RetryAt)
+            {
+                decodeRetries[path] = (entry.Attempts, 0);
+                problems.Remove(path);
+                retryReady = true;
+            }
+            else
+            {
+                float waitSec = (float)((entry.RetryAt - now) / (double)Stopwatch.Frequency);
+                if (waitSec < soonestSeconds)
+                    soonestSeconds = waitSec;
+            }
+        }
+        if (retryReady)
+            Want();
+        if (soonestSeconds < float.MaxValue)
+            Engine.WindowManager.RequestTickIn(Math.Max(0.02f, soonestSeconds));
     }
 
     /// <summary>

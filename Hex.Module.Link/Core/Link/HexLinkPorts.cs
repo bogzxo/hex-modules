@@ -95,6 +95,31 @@ internal sealed class HexLinkPorts : IDisposable
     public static bool IsLoopbackHost(string host) =>
         host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || (IPAddress.TryParse(host, out IPAddress? ip) && IPAddress.IsLoopback(ip));
 
+    public static bool IsPrivateLanAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+        if (IPAddress.IsLoopback(address))
+            return false;
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            address.TryWriteBytes(bytes, out _);
+            return bytes[0] == 10
+                || (bytes[0] == 172 && (bytes[1] & 0xF0) == 16)
+                || (bytes[0] == 192 && bytes[1] == 168)
+                || (bytes[0] == 169 && bytes[1] == 254);
+        }
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            Span<byte> bytes = stackalloc byte[16];
+            address.TryWriteBytes(bytes, out _);
+            return (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80)
+                || (bytes[0] & 0xFE) == 0xFC;
+        }
+        return false;
+    }
+
     /// <summary>
     /// Shares a port. Only loopback targets unless <paramref name="allowLan"/>; names are 1 to 40 characters. Throws
     /// <see cref="ArgumentException"/> with what's wrong.
@@ -109,10 +134,27 @@ internal sealed class HexLinkPorts : IDisposable
             throw new ArgumentException("That is not a host.");
         if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
             host = "127.0.0.1";
-        if (IPAddress.TryParse(host, out IPAddress? ip) && IPAddress.IsLoopback(ip))
-            host = ip.AddressFamily == AddressFamily.InterNetworkV6 ? "::1" : "127.0.0.1";
+        if (IPAddress.TryParse(host, out IPAddress? ip))
+        {
+            if (ip.IsIPv4MappedToIPv6)
+                ip = ip.MapToIPv4();
+            if (IPAddress.IsLoopback(ip))
+                host = ip.AddressFamily == AddressFamily.InterNetworkV6 ? "::1" : "127.0.0.1";
+            else if (!allowLan)
+                throw new ArgumentException($"{host} is not this machine. Only loopback can be shared unless sharing a LAN host is explicitly allowed.");
+            else if (!IsPrivateLanAddress(ip))
+                throw new ArgumentException($"{host} is not a private LAN address (RFC1918, link-local, or IPv6 ULA).");
+            else
+                host = ip.ToString();
+        }
         else if (!allowLan)
+        {
             throw new ArgumentException($"{host} is not this machine. Only loopback can be shared unless sharing a LAN host is explicitly allowed.");
+        }
+        else
+        {
+            throw new ArgumentException($"{host} is not a private LAN IP address (RFC1918, link-local, or IPv6 ULA).");
+        }
 
         HexLinkShare share;
         lock (gate)
@@ -166,7 +208,7 @@ internal sealed class HexLinkPorts : IDisposable
     }
 
     private static HexLinkOpenedPort Describe(Opened each) => new(each.Peer.Device.Id, each.Peer.Device.Name, each.Share.Id, each.Share.Name,
-        each.Share.Port, each.LocalPort, each.Peer.Tunnels?.Using ?? 0);
+        each.Share.Port, each.LocalPort, each.Peer.Tunnels?.UsingFor(each.Share.Id) ?? 0);
 
     /// <summary>Lists a linked device's shares, and keeps what it said. Throws what the device refused with.</summary>
     public async Task<IReadOnlyList<HexLinkRemoteShare>> ListAsync(HexLinkPeer peer, CancellationToken cancel = default)
@@ -255,6 +297,7 @@ internal sealed class HexLinkPorts : IDisposable
     {
         try { open.Stop.Cancel(); } catch (Exception) { }
         try { open.Listener.Stop(); } catch (Exception) { }
+        open.Peer.Tunnels?.CloseUsed(open.Share.Id);
     }
 
     /// <summary>Closes an opened port (by share id or name) and forgets wanting it back. False when it wasn't open.</summary>

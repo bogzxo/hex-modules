@@ -59,8 +59,18 @@ internal sealed partial class Kernel : IAsyncDisposable
     /// <summary>What it said about itself once it was up (its language_info), empty until then.</summary>
     public JsonObject Info { get; private set; } = [];
 
+    private readonly StringBuilder log = new();
+    private readonly Lock logLock = new();
+
     /// <summary>What the kernel wrote to its own output as it started and since, for when it never comes up.</summary>
-    public StringBuilder Log { get; } = new();
+    public string Log
+    {
+        get
+        {
+            lock (logLock)
+                return log.ToString();
+        }
+    }
 
     public Kernel(KernelSpec spec, string folder)
     {
@@ -112,6 +122,7 @@ internal sealed partial class Kernel : IAsyncDisposable
         foreach (var (name, value) in spec.Env)
             start.Environment[name] = value;
         start.Environment["PYTHONUNBUFFERED"] = "1";
+        ApplyDefaultEnvironment(start.Environment);
         PrepareInterrupt(start);
 
         stopToken.ThrowIfCancellationRequested();
@@ -261,22 +272,28 @@ internal sealed partial class Kernel : IAsyncDisposable
         }
     }
 
-    private void Note(string? line)
+    internal static void ApplyDefaultEnvironment(IDictionary<string, string?> environment)
+    {
+        if (!environment.TryGetValue("PYDEVD_DISABLE_FILE_VALIDATION", out string? existing) || existing is null)
+            environment["PYDEVD_DISABLE_FILE_VALIDATION"] = "1";
+    }
+
+    internal void Note(string? line)
     {
         if (line is null)
             return;
         const int cap = 64 * 1024;
-        lock (Log)
+        lock (logLock)
         {
             if (line.Length >= cap)
             {
-                Log.Clear();
-                Log.Append(line.AsSpan(line.Length - (cap / 2))).AppendLine();
+                log.Clear();
+                log.Append(line.AsSpan(line.Length - (cap / 2))).AppendLine();
                 return;
             }
-            Log.AppendLine(line);
-            if (Log.Length > cap)
-                Log.Remove(0, Log.Length - (cap / 2));
+            log.AppendLine(line);
+            if (log.Length > cap)
+                log.Remove(0, log.Length - (cap / 2));
         }
     }
 

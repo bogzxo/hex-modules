@@ -209,7 +209,7 @@ internal sealed partial class AgenticController
     /// <summary>Delete Unused Pictures: the pasted pictures no chat mentions found, then asked about.</summary>
     private void AskDeleteUnusedImages()
     {
-        string[] keep = [.. agentImages];
+        string[] keep = [.. agentImages, .. agentDrafts.Values.SelectMany(draft => draft.Images)];
         DateTime now = DateTime.UtcNow;
         InBackground("find unused pictures", () => HexDataTidy.UnusedImages(HexData.AgentImages, [HexData.AgentChats, HexData.AgentHistory], keep, now), unused =>
         {

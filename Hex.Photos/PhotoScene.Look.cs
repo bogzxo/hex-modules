@@ -18,7 +18,6 @@ internal sealed partial class PhotoScene
     private static readonly HexLookInputs LookInputs = new(HexSettings.USUAL_TERMINAL_THEME);
     private HexSceneLook look = null!;
     private HexFrame frame = null!;
-    private UISkin? dressedSkin;
     // The frame dresses a status bar with the title bar, Hex Photos has none of its own to show
     private readonly StatusBar noStatusBar = new() { Visible = false };
 
@@ -34,6 +33,7 @@ internal sealed partial class PhotoScene
             new(SKIN_NAME, SKIN_DIRECTORY, SKIN_FILE), DressChrome, DressGlassFallback,
             initialTheme: initialTheme, initialAccent: initialAccent);
         frame = look.Frame;
+        compositor.SkinChanged += _ => DressChrome();
     }
 
     private void BuildLook()
@@ -44,13 +44,7 @@ internal sealed partial class PhotoScene
 
     private void ApplyLook() => look.Apply(settings, LookInputs);
 
-    private void UpdateLook()
-    {
-        look.Tick(settings, LookInputs, sceneActive: !Asleep);
-        // A theme request takes effect in the compositor after the scene has applied the settings.
-        if (compositor.Skin is { } skin && !ReferenceEquals(skin, dressedSkin))
-            DressChrome();
-    }
+    private void UpdateLook() => look.Tick(settings, LookInputs, sceneActive: !Asleep);
 
     /// <summary>The window dressed for the skin and the material: its tone, the title bar on it, the stage and the strip.</summary>
     private void DressChrome()
@@ -63,7 +57,6 @@ internal sealed partial class PhotoScene
             : Appearance.BackdropTint ? shape.Window : shape.Card;
         DressStage(skin, shape);
         DressGlassFallback();
-        dressedSkin = skin;
         Engine.WindowManager.NoteChange();
     }
 

@@ -17,11 +17,13 @@ internal sealed partial class LocalAiController
     // A card for a group of rows, edged in the accent when it's the one chosen
     private StackPanel LocalAiCard(StackPanel body, bool accent = false)
     {
-        var card = body.Add(new ThemeLocalAiPanel(skin =>
-            (skin.Palette.Raised, accent ? skin.Palette.Accent : skin.Palette.Border))
+        var card = body.Add(new Panel
         {
-            Fill = UIFill.Horizontal, Radius = 8, Padding = new UIEdges(10, 8, 10, 8),
-            Color = Skin?.Palette.Raised, Outline = accent ? Skin?.Palette.Accent : Skin?.Palette.Border
+            SurfaceRole = UISurfaceRole.Raised,
+            OutlineTone = accent ? UITone.Accent : null,
+            Fill = UIFill.Horizontal,
+            Radius = 8,
+            Padding = new UIEdges(10, 8, 10, 8)
         });
         return card.Add(new StackPanel { Spacing = 4, Fill = UIFill.Horizontal, Anchor = Origin.TopLeft, Pivot = Origin.TopLeft });
     }
@@ -29,36 +31,15 @@ internal sealed partial class LocalAiController
     // A notice in Hex's style: an icon and a sentence on a tint of the tone's colour (warning, info or the plain panel)
     private void LocalAiNotice(StackPanel body, string icon, string text, UIBadgeTone tone = UIBadgeTone.Info)
     {
-        Vector4? ResolveTint(UISkin? s) => tone switch
+        UITone mapped = tone switch
         {
-            UIBadgeTone.Warning => s?.Palette.Warning,
-            UIBadgeTone.Danger => s?.Palette.Error,
-            UIBadgeTone.Success => s?.Palette.Success,
-            _ => s?.Palette.Accent
+            UIBadgeTone.Warning => UITone.Warning,
+            UIBadgeTone.Danger => UITone.Danger,
+            UIBadgeTone.Success => UITone.Success,
+            UIBadgeTone.Neutral => UITone.Neutral,
+            _ => UITone.Info
         };
-        Vector4? tint = ResolveTint(Skin);
-        var panel = body.Add(new ThemeLocalAiPanel(skin =>
-        {
-            Vector4? t = ResolveTint(skin);
-            return (t is { } c ? c with { W = 0.12f } : skin.Palette.Field,
-                t is { } edge ? edge with { W = 0.45f } : Vector4.Zero);
-        })
-        {
-            Fill = UIFill.Horizontal, Radius = 6, Padding = new UIEdges(10, 6, 10, 6),
-            Color = tint is { } colour ? colour with { W = 0.12f } : Skin?.Palette.Field, Outline = tint is { } edge ? edge with { W = 0.45f } : null
-        });
-        panel.Add(new Label { Text = UIRichText.Literal($"$({icon}) " + text), TextScale = LINK_SMALL, Wrap = true, Align = Origin.TopLeft, Fill = UIFill.Horizontal });
-    }
-
-    private sealed class ThemeLocalAiPanel(Func<UISkin, (Vector4 Fill, Vector4 Outline)> palette) : Panel
-    {
-        protected override void Paint(Horizon.UI.Drawing.UIDrawList list)
-        {
-            var (fill, outline) = palette(list.Skin);
-            Color = fill;
-            Outline = outline;
-            base.Paint(list);
-        }
+        body.Add(new Notice(text, mapped, icon) { TextScale = LINK_SMALL });
     }
 
     // "Started outside Hex", said once, with the way out: Hex's own server, set up on the Engine page
@@ -150,6 +131,12 @@ internal sealed partial class LocalAiController
             ApplyPredictModel(model);
         SaveSettings();
         RefreshSettingRow(role == LocalAiRole.Predict ? "local_ai_predict_model" : "local_ai_chat_model");
+        if (role == LocalAiRole.Predict)
+        {
+            RefreshSettingRow("local_ai_engine");
+            RefreshSettingRow("edit_predictions_provider");
+            RefreshSettingRow("edit_predictions_model");
+        }
         InvalidatePredictionItem();
         RefreshLlamaSetup();
     }

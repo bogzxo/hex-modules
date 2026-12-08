@@ -62,13 +62,22 @@ internal sealed partial class LinkController
     private async Task<bool> LinkConfirmAuthorityLost(string name, CancellationToken cancel)
     {
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        UIDialog? dialog = null;
+        using CancellationTokenRegistration cancelReg = cancel.Register(() =>
+        {
+            done.TrySetCanceled(cancel);
+            PostLink(() => dialog?.Close());
+        });
         await OnEditorForLink(() =>
         {
-            UIDialog.Show(chrome, Said("link.authority_make"), Said("link.authority_confirm_lost", ("folder", name)),
+            if (cancel.IsCancellationRequested)
+                return false;
+            dialog = UIDialog.Show(chrome, Said("link.authority_make"), Said("link.authority_confirm_lost", ("folder", name)),
                 new DialogChoice(Said("link.authority_make"), () => done.TrySetResult(true), Risky: true),
                 new DialogChoice(Said("keys.leave_it"), () => done.TrySetResult(false)));
+            dialog.Closed += () => done.TrySetResult(false);
             return true;
-        }).WaitAsync(cancel);
+        }, cancel).WaitAsync(cancel);
         return await done.Task.WaitAsync(cancel);
     }
 

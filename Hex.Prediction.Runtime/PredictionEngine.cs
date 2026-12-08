@@ -20,7 +20,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
     // The document being typed in, its version, and what's wanted of it; guarded by gate
     private object? document;
     private int version;
-    private bool pending, immediate, dismissed;
+    private bool pending, immediate, dismissed, manual;
     private long editedAt;
 
     // Failures in a row and when the next try may be; guarded by gate
@@ -122,6 +122,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             dismissed = false;
             editedAt = time.GetTimestamp();
             immediate = false;
+            manual = false;
             pending = !ShortcutOnly && !(typedThrough && same);
             // A keystroke ends the far questions: the ones in flight and the ones still to ask
             farQueue.Clear();
@@ -182,10 +183,13 @@ internal sealed partial class PredictionEngine(TimeProvider time)
         if (InstructActive)
             return;
 
+        bool bypassCache;
         lock (gate)
         {
             pending = false;
             immediate = false;
+            bypassCache = manual;
+            manual = false;
             isDismissed = dismissed;
         }
         if (isDismissed || Snapshot(doc) is not { } snapshot)
@@ -199,12 +203,12 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             return;
         }
 
-        StartRun(snapshot, options, asked);
+        StartRun(snapshot, options, asked, bypassCache);
     }
 
     // Apart from Tick so the closure the run needs is made only when there is a run: a closure over what Tick holds would be
     // made at every tick, idle ones too
-    private void StartRun(PredictionSnapshot snapshot, PredictionOptions options, IPredictionProvider asked)
+    private void StartRun(PredictionSnapshot snapshot, PredictionOptions options, IPredictionProvider asked, bool bypassCache)
     {
         var cancel = new CancellationTokenSource();
         lock (gate)
@@ -212,7 +216,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             Stop(counted: true);
             flight = cancel;
             SetStatus(PredictionStatus.Waiting, "Waiting for a prediction.");
-            running = Task.Run(() => Run(snapshot, options, asked, cancel));
+            running = Task.Run(() => Run(snapshot, options, asked, cancel, bypassCache));
         }
     }
 
@@ -261,6 +265,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             editedAt = time.GetTimestamp();
             pending = true;
             immediate = true;
+            manual = false;
             dismissed = false;
             farNow = true;
         }
@@ -277,18 +282,20 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             ClearFar();
             Volatile.Write(ref ready, null);
             pending = false;
+            manual = false;
             dismissed = true;
         }
     }
 
     /// <summary>A prediction asked for by hand: now, whatever was dismissed and however many failed.</summary>
-    public void PredictNow(object document)
+    public void PredictNow(object document, bool bypassCache = false)
     {
         lock (gate)
         {
             this.document = document;
             pending = true;
             immediate = true;
+            manual = bypassCache;
             dismissed = false;
             retryAt = 0;
         }
@@ -306,6 +313,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             Volatile.Write(ref ready, null);
             this.document = null;
             pending = false;
+            manual = false;
             if (Status == PredictionStatus.Waiting)
                 SetStatus(PredictionStatus.Ok, "");
         }
@@ -430,6 +438,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
             ClearFar(answers: true);
             warmedFor = null;
             pending = false;
+            manual = false;
             document = null;
             Volatile.Write(ref ready, null);
             previousPreload = preload;
@@ -455,7 +464,7 @@ internal sealed partial class PredictionEngine(TimeProvider time)
     }
 
     // Off the editor's thread: the prompt, the cache, the request and its answer
-    private async Task Run(PredictionSnapshot snapshot, PredictionOptions options, IPredictionProvider asked, CancellationTokenSource cancelSource)
+    private async Task Run(PredictionSnapshot snapshot, PredictionOptions options, IPredictionProvider asked, CancellationTokenSource cancelSource, bool bypassCache)
     {
         CancellationToken cancel = cancelSource.Token;
         long started = time.GetTimestamp();
@@ -477,10 +486,17 @@ internal sealed partial class PredictionEngine(TimeProvider time)
                 History.Renames.Hint(snapshot.Path, text));
 
             PredictionCache? cache = asked is LinkProvider link ? link.Cache : Cache;
-            string? key = cache is null ? null : PredictionCache.Key(text, caret, options.Model, format.Name);
-            if (key is not null && snapshot.Notebook is { } notebook)
-                key = string.Join('\0', key, snapshot.Path, snapshot.Language, notebook.Before, notebook.After);
-            if (cache is not null && key is not null && cache.TryGet(key, caret, out IReadOnlyList<PredictionEdit> cached, out int? cachedCaret))
+            string? key = cache is null
+                ? null
+                : PredictionCache.Key(
+                    text,
+                    caret,
+                    options.Model,
+                    format.Name,
+                    snapshot.Path,
+                    PredictionHistory.Hash(input.Events),
+                    PredictionCache.ContextHash(snapshot.Language, input.Related, input.Rename, snapshot.Notebook));
+            if (!bypassCache && cache is not null && key is not null && cache.TryGet(key, caret, out IReadOnlyList<PredictionEdit> cached, out int? cachedCaret))
             {
                 var timing = new PredictionTiming(0, Elapsed(started), 0, 0);
                 Finish(snapshot, text, caret, cached, cachedCaret, true, timing, format, cancel);

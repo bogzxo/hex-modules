@@ -51,15 +51,6 @@ internal sealed partial class AgenticController
     /// <summary>A bounded viewport over every match; late discovery and resize both invalidate it.</summary>
     private void DrawAgentSlash()
     {
-        // Clicking a non-text control clears compositor focus. Keep the composer focused while its popup
-        // owns the pointer, otherwise the scrollbar and rows disappear before the release reaches them.
-        if (agentsSlash is { } popup && compositor.Focus is null)
-        {
-            bool inside = popup.IsDraggingBar;
-            for (UIComponent? over = compositor.HoveredComponent; over is not null; over = over.Parent)
-                inside |= ReferenceEquals(over, popup);
-            if (inside) agentsInput.Focus();
-        }
         // The /word the caret is in, anywhere in what's written: it only came up while the box held nothing else
         SlashTyped? slashed = compositor.Focus == agentsInput ? SlashAtCaret() : null;
         if (slashed is null && agentsSlashDismissed.Length == 0 && agentsSlashFor.Length == 0)
@@ -105,7 +96,8 @@ internal sealed partial class AgenticController
             Anchor = Origin.Bottom, Pivot = Origin.Bottom, Fill = UIFill.Horizontal,
             Position = new Vector2(0, agentsComposeTall + 4),
             Size = new Vector2(0, MathF.Min(room, MathF.Min(height, SLASH_MOST * SLASH_DESCRIPTION_ROW + 8))),
-            Padding = new UIEdges(4), Color = ground with { W = 1.0f }, Radius = 8, Fade = 0, WheelStep = SLASH_DESCRIPTION_ROW
+            Padding = new UIEdges(4), Color = ground with { W = 1.0f }, Radius = 8, Fade = 0, WheelStep = SLASH_DESCRIPTION_ROW,
+            PreserveFocus = true
         });
         var rows = agentsSlash.Add(new StackPanel { Fill = UIFill.Horizontal, Spacing = 0 });
         foreach (HexAgentCommand command in matches)
@@ -193,16 +185,7 @@ internal sealed partial class AgenticController
         Button selected = agentsSlashRows[agentsSlashSelected].Button;
         selected.Selected = true;
 
-        // Into sight by the rows' own heights, not by where they were last laid out, which a held key's repeats outran
-        float top = 0.0f;
-        for (int i = 0; i < agentsSlashSelected; i++)
-            top += agentsSlashRows[i].Button.Size.Y;
-        float bottom = top + selected.Size.Y, sight = agentsSlash.Bounds.Shrink(agentsSlash.Padding).Height;
-        float at = agentsSlash.OffsetGoal;
-        if (top < at)
-            agentsSlash.ScrollTo(top);
-        else if (bottom > at + sight)
-            agentsSlash.ScrollTo(bottom - sight);
+        agentsSlash.ScrollIntoView(selected, smooth: true);
         return true;
     }
 

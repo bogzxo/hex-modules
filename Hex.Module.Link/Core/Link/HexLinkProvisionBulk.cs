@@ -126,7 +126,7 @@ internal sealed partial class HexLinkPeer
             if (!verified)
             {
                 if (!session.IsClosed)
-                    session.Tell("git/cancel", new JsonObject { ["id"] = id });
+                    await session.TellAsync("git/cancel", new JsonObject { ["id"] = id }).ConfigureAwait(false);
                 if (received is not null)
                     HexLinkGit.TryDelete(received);
             }
@@ -206,7 +206,7 @@ internal sealed partial class HexLinkPeer
             if (!keep)
             {
                 if (!session.IsClosed)
-                    session.Tell("git/cancel", new JsonObject { ["id"] = id });
+                    await session.TellAsync("git/cancel", new JsonObject { ["id"] = id }).ConfigureAwait(false);
                 HexLinkGit.TryDelete(path);
             }
         }

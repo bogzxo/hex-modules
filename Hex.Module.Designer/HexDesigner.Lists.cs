@@ -8,46 +8,198 @@ using Horizon.UI.Components;
 
 namespace Hex.Dawn;
 
-// The designer's lists, the tree of the layout and its layers.
+// The designer's lists, the collapsible hierarchy tree of the layout and its layers.
 internal sealed partial class HexDesigner
 {
+    private readonly HashSet<UIComponent> collapsedContainers = [];
+    private string treeFilterText = string.Empty;
+    private TextBox? treeFilterBox;
+    private TextBox? treeRenameBox;
+    private UIComponent? treeRenamingTarget;
+
+    internal void BeginRenameSelectedComponent()
+    {
+        if (document.Selected is not { } target || treeRenameBox is null)
+            return;
+        treeRenamingTarget = target;
+        treeRenameBox.Text = document.NameOf(target);
+        treeRenameBox.Visible = true;
+        treeRenameBox.Focus();
+    }
+
+    private void CommitComponentRename(string typed)
+    {
+        if (treeRenameBox is not null)
+            treeRenameBox.Visible = false;
+        UIComponent? target = treeRenamingTarget;
+        treeRenamingTarget = null;
+        string trimmed = (typed ?? string.Empty).Trim();
+        if (target is null || trimmed.Length == 0)
+            return;
+
+        if (document.Rename(target, trimmed))
+        {
+            treeDirty = inspectorDirty = codeDirty = true;
+            recordPending = true;
+            settleTimer = 0.0f;
+        }
+        else
+        {
+            context.Notices.Say($"Could not rename to '{trimmed}'", error: true);
+        }
+    }
+
+    private void EnsureTreeFilterBox()
+    {
+        if (treeFilterBox is not null || treeScroll.Parent is not UIComponent host)
+            return;
+
+        int scrollIndex = IndexOf(host.Children, treeScroll);
+        if (scrollIndex < 0)
+            return;
+
+        treeFilterBox = new TextBox
+        {
+            Layer = treeScroll.Layer,
+            Fill = UIFill.Horizontal,
+            Size = new Vector2(80.0f, 24.0f),
+            Placeholder = "Filter components...",
+            OnChanged = txt =>
+            {
+                treeFilterText = (txt ?? string.Empty).Trim();
+                RebuildComponentTree();
+            }
+        };
+        host.Insert(scrollIndex, treeFilterBox);
+
+        treeRenameBox = new TextBox
+        {
+            Layer = treeScroll.Layer,
+            Fill = UIFill.Horizontal,
+            Size = new Vector2(80.0f, 24.0f),
+            Visible = false,
+            Placeholder = "Rename component (Enter)...",
+            OnSubmitted = CommitComponentRename
+        };
+        host.Insert(scrollIndex + 1, treeRenameBox);
+    }
+
+    private bool HasVisibleDesignerChildren(UIComponent component)
+    {
+        foreach (UIComponent child in component.Children)
+        {
+            if (document.OwnerOf(child) == child)
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsHiddenByCollapsedAncestor(UIComponent component)
+    {
+        for (UIComponent? p = component.Parent; p is not null; p = p.Parent)
+        {
+            if (collapsedContainers.Contains(p))
+                return true;
+        }
+        return false;
+    }
+
+    internal void ToggleTreeNodeCollapsed(UIComponent container)
+    {
+        if (!collapsedContainers.Add(container))
+            collapsedContainers.Remove(container);
+        RebuildComponentTree();
+    }
+
     internal void RebuildComponentTree()
     {
         window.UseSideTree(false);
         treeTitle.Text = context.Strings.Said("side.designer");
+        EnsureTreeFilterBox();
+        if (treeFilterBox is not null)
+            treeFilterBox.Visible = LayoutTools;
 
-        var components = document.Walk().ToList();
-        componentCount = components.Count;
+        var all = document.Walk().ToList();
+        componentCount = all.Count;
         countedDocument = document;
         countSynced = true;
-        var items = layout.Populate(tree, components.Count);
+
+        bool filtering = treeFilterText.Length > 0;
+        var shown = new List<(UIComponent Component, int Depth)>(all.Count);
+        for (int i = 0; i < all.Count; i++)
+        {
+            var (component, depth) = all[i];
+            if (!filtering && IsHiddenByCollapsedAncestor(component))
+                continue;
+
+            string kind = UIModule.KindOf(component) ?? "component";
+            string name = document.NameOf(component);
+            if (filtering
+                && !name.Contains(treeFilterText, StringComparison.OrdinalIgnoreCase)
+                && !kind.Contains(treeFilterText, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            shown.Add((component, depth));
+        }
+
+        treeRows.Clear();
+        var items = layout.Populate(tree, shown.Count);
 
         for (int i = 0; i < items.Count; i++)
         {
-            var (component, depth) = components[i];
+            var (component, depth) = shown[i];
             var row = items[i].Get<Button>("row");
             var caption = items[i].Get<Label>("caption");
 
-            // The text steps in with how deep in the layout the component is
             string kind = UIModule.KindOf(component) ?? "component";
-            caption.Text = $"$({KindIcon(kind)}) {document.NameOf(component)}  [color:#7f8a9e]{kind}[/color]";
-            caption.Position = new Vector2(10 + depth * 14, 0);
+            bool hasChildren = HasVisibleDesignerChildren(component);
+            bool collapsed = collapsedContainers.Contains(component);
+            string disclosure = hasChildren ? (collapsed ? "$(chevron-right) " : "$(chevron-down) ") : "   ";
+            string visBadge = component.Visible && !component.IsHiddenByLayer ? string.Empty : " $(eye-closed)";
+
+            caption.Text = $"{disclosure}$({KindIcon(kind)}) {document.NameOf(component)}  [color:#7f8a9e]{kind}[/color]{visBadge}";
+            caption.Position = new Vector2(6 + depth * 12, 0);
             caption.Color = component.Visible && !component.IsHiddenByLayer ? null : context.Panels.Dim;
 
-            // Ctrl or shift adds a row to what's selected, a right click is the menu for it (and the rest of what's selected)
-            row.Selected = document.IsSelected(component);
-            row.OnPressed = () => Pick(component);
+            // Clicking the disclosure arrow region collapses/expands containers; clicking anywhere else picks the component
+            UIComponent target = component;
+            row.Selected = document.IsSelected(target);
+            row.OnPressed = () =>
+            {
+                if (hasChildren)
+                {
+                    float localClickX = chrome.ToLocal(compositor.Pointer.Position).X - row.Bounds.Min.X;
+                    float chevronMaxX = 6 + depth * 12 + 18;
+                    if (localClickX <= chevronMaxX)
+                    {
+                        ToggleTreeNodeCollapsed(target);
+                        return;
+                    }
+                }
+                Pick(target);
+            };
             row.OnContextMenu = _ =>
             {
-                if (!document.IsSelected(component))
-                    Select(component);
-                ShowComponentMenu(compositor.Pointer.Position);
+                if (!document.IsSelected(target))
+                    Select(target);
+                var menu = new Menu(document.NameOf(target));
+                menu.Add("Rename", BeginRenameSelectedComponent, icon: "edit");
+                menu.Add("Duplicate", DuplicateSelected, icon: "files");
+                menu.Add("Move Up", () => MoveSelected(-1), icon: "arrow-up");
+                menu.Add("Move Down", () => MoveSelected(1), icon: "arrow-down");
+                menu.Add("Move Into Previous Container", () => MoveSelectedAcross(inwards: true), icon: "arrow-right");
+                menu.Add("Move Out of Container", () => MoveSelectedAcross(inwards: false), icon: "arrow-left");
+                menu.AddSeparator();
+                menu.Add("Delete", DeleteAll, icon: "trash", tone: Horizon.UI.Skinning.UITone.Danger);
+                ContextMenu.Show(chrome, compositor.Pointer.Position, menu);
             };
-            treeRows[component] = row;
+            treeRows[target] = row;
         }
 
-        if (components.Count == 0)
-            window.Hint(tree, "Nothing here yet. Add something\nfrom the toolbox above.");
+        if (shown.Count == 0)
+            window.Hint(tree, filtering ? "No matching components." : "Nothing here yet. Add something\nfrom the toolbox above.");
 
         RebuildLayers();
     }
@@ -76,6 +228,16 @@ internal sealed partial class HexDesigner
             caption.Color = hidden ? context.Panels.Dim : null;
 
             row.OnPressed = () => ToggleLayer(name);
+            row.OnContextMenu = at =>
+            {
+                var menu = new Menu(name);
+                menu.Add(hidden ? "Show Layer" : "Hide Layer", () => ToggleLayer(name), icon: hidden ? "eye" : "eye-closed");
+                menu.Add("Solo Layer", () => SoloLayer(name), icon: "layers");
+                menu.Add("Show All Layers", ShowAllLayers, icon: "eye");
+                if (document.Selected is { } sel)
+                    menu.Add($"Move '{document.NameOf(sel)}' to Layer", () => Set(sel, "layer", new StringValue(name)), icon: "arrow-right");
+                ContextMenu.Show(chrome, at, menu);
+            };
             layerRows[name] = row;
         }
 
@@ -83,6 +245,14 @@ internal sealed partial class HexDesigner
         {
             window.Hint(layers, "No layers yet. A component gets one\nin its properties, under Layer.");
         }
+    }
+
+    private void SoloLayer(string targetLayer)
+    {
+        foreach (string layer in document.Module.Layers)
+            document.Module.SetLayerVisible(layer, string.Equals(layer, targetLayer, StringComparison.Ordinal));
+        treeDirty = codeDirty = true;
+        context.Notices.Say($"Soloing layer '{targetLayer}'");
     }
 
     private void ToggleLayer(string name)

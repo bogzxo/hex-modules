@@ -26,8 +26,8 @@ internal sealed partial class HexLinkSession
     {
         var sent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         Channel<Outgoing> queue = priority ? control : outgoing;
-        await QueueJson(queue, new Outgoing(message, cancel, sent), cancel);
-        return await sent.Task.WaitAsync(cancel);
+        await QueueJson(queue, new Outgoing(message, cancel, sent), cancel).ConfigureAwait(false);
+        return await sent.Task.WaitAsync(cancel).ConfigureAwait(false);
     }
 
     // The caller supplies replaceable state, such as the latest pointer or current grants. Ordered updates use TellAsync.
@@ -73,7 +73,7 @@ internal sealed partial class HexLinkSession
 
     private async ValueTask QueueJson(Channel<Outgoing> queue, Outgoing message, CancellationToken cancel)
     {
-        await queue.Writer.WriteAsync(message, cancel);
+        await queue.Writer.WriteAsync(message, cancel).ConfigureAwait(false);
         sendReady.Release();
     }
 
@@ -101,9 +101,12 @@ internal sealed partial class HexLinkSession
                     }
                 }
                 if (next.Cancel.IsCancellationRequested)
+                {
+                    next.Sent?.TrySetCanceled(next.Cancel);
                     continue;
+                }
 
-                bool sent = await WriteJson(next.Message, stop);
+                bool sent = await WriteJson(next.Message, stop).ConfigureAwait(false);
                 next.Sent?.TrySetResult(sent);
                 if (!sent && next.Sent is null)
                     AuditFault("send", new InvalidDataException("A notification exceeded the Link message limit."));
@@ -120,15 +123,12 @@ internal sealed partial class HexLinkSession
         }
         finally
         {
-            while (control.Reader.TryRead(out _))
-            {
-            }
-            while (replies.Reader.TryRead(out _))
-            {
-            }
-            while (outgoing.Reader.TryRead(out _))
-            {
-            }
+            while (control.Reader.TryRead(out Outgoing dropped))
+                dropped.Sent?.TrySetResult(false);
+            while (replies.Reader.TryRead(out Outgoing dropped))
+                dropped.Sent?.TrySetResult(false);
+            while (outgoing.Reader.TryRead(out Outgoing dropped))
+                dropped.Sent?.TrySetResult(false);
             while (bulkControl.Reader.TryRead(out BulkFrame frame))
                 frame.Release();
             while (bulkOutgoing.Reader.TryRead(out BulkFrame frame))

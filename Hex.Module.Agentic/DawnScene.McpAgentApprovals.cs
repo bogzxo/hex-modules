@@ -68,6 +68,75 @@ internal sealed partial class AgenticController
     }
 
     /// <summary>
+    /// Translates a portable permission preset (<c>read_only</c>, <c>workspace_edit</c>, <c>full_shell</c>) into the
+    /// target agent system's native options and rules without overriding explicit spawn options.
+    /// </summary>
+    internal static void ApplyPermissionPreset(string agent, string preset, HexAgentChat chat)
+    {
+        string normalized = preset.Trim().ToLowerInvariant();
+        switch (agent)
+        {
+            case "claude_code":
+                if (!chat.Options.ContainsKey("permission_mode"))
+                    chat.Options["permission_mode"] = normalized switch
+                    {
+                        "read_only" => "plan",
+                        "workspace_edit" => "acceptEdits",
+                        "full_shell" => "bypassPermissions",
+                        _ => "acceptEdits"
+                    };
+                break;
+
+            case "antigravity":
+                if (!chat.Options.ContainsKey("mode"))
+                    chat.Options["mode"] = normalized switch
+                    {
+                        "read_only" => "plan",
+                        "workspace_edit" => "accept-edits",
+                        "full_shell" => "anything",
+                        _ => "accept-edits"
+                    };
+                if (normalized == "full_shell" && !chat.Options.ContainsKey(ALLOW))
+                    chat.Options[ALLOW] = "mcp(hex/*)\ncommand(*)";
+                else if (normalized is "read_only" or "workspace_edit" && !chat.Options.ContainsKey(ALLOW))
+                    chat.Options[ALLOW] = "mcp(hex/*)";
+                break;
+
+            case "codex":
+                if (!chat.Options.ContainsKey("sandbox"))
+                    chat.Options["sandbox"] = normalized switch
+                    {
+                        "read_only" => "read-only",
+                        "workspace_edit" => "workspace-write",
+                        "full_shell" => "danger-full-access",
+                        _ => "workspace-write"
+                    };
+                if (!chat.Options.ContainsKey("approval_policy"))
+                    chat.Options["approval_policy"] = normalized == "full_shell" ? "never" : "auto";
+                break;
+
+            case "local":
+                if (!chat.Options.ContainsKey("profile"))
+                    chat.Options["profile"] = normalized switch
+                    {
+                        "read_only" => "minimal",
+                        "workspace_edit" => "write",
+                        "full_shell" => "write",
+                        _ => "ask"
+                    };
+                if (!chat.Options.ContainsKey("approvals"))
+                    chat.Options["approvals"] = normalized switch
+                    {
+                        "read_only" => "ask",
+                        "workspace_edit" => "edits",
+                        "full_shell" => "all",
+                        _ => "edits"
+                    };
+                break;
+        }
+    }
+
+    /// <summary>
     /// An approval asked by an agent another started, sent to that one as a question it answers with hex_agent_approve,
     /// starting its next turn if it had finished. One started by the person, or told its requests are the person's, has
     /// its card alone.

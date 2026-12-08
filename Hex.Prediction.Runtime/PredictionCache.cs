@@ -25,11 +25,30 @@ internal sealed class PredictionCache
         }
     }
 
-    /// <summary>The key for a caret in a text asked of a model in a format.</summary>
-    public static string Key(string text, int caret, string model, string format)
+    /// <summary>The key for a caret in a text asked of a model in a format, optionally scoped by file path and edit/context hash.</summary>
+    public static string Key(string text, int caret, string model, string format, string path = "", string historyHash = "", string contextHash = "")
     {
         int start = Math.Max(0, caret - BEFORE), end = Math.Min(text.Length, caret + AFTER);
-        return string.Concat(model + "\0" + format + "\0", text.AsSpan(start, end - start), "\0" + (caret - start).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return string.Concat(
+            model + "\0" + format + "\0" + path + "\0" + historyHash + "\0" + contextHash + "\0",
+            text.AsSpan(start, end - start),
+            "\0" + (caret - start).ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>A short hash of language, related excerpts, rename hint, and notebook cells so context changes miss stale cache entries.</summary>
+    public static string ContextHash(string language, IReadOnlyList<PredictionExcerpt> related, PredictionRenameHint? rename, PredictionNotebookContext? notebook)
+    {
+        if (related.Count == 0 && rename is null && notebook is null)
+            return language;
+        var builder = new System.Text.StringBuilder(language);
+        foreach (PredictionExcerpt excerpt in related)
+            builder.Append('\0').Append(excerpt.Path).Append('\0').Append(excerpt.Text);
+        if (rename is not null)
+            builder.Append('\0').Append(rename.OldName).Append('\0').Append(rename.NewName).Append('\0').Append(rename.Remaining);
+        if (notebook is not null)
+            builder.Append('\0').Append(notebook.Before).Append('\0').Append(notebook.After);
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(builder.ToString()));
+        return language + ":" + Convert.ToHexString(hash, 0, 8);
     }
 
     /// <summary>

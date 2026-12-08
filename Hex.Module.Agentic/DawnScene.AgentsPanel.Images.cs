@@ -118,10 +118,11 @@ internal sealed partial class AgenticController
         {
             string path = agentImages[i];
             bool isPdf = path.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
+            bool isImage = !isPdf && IsPicture(path);
             // The picture itself small, a press opening it full screen, its cross in its corner. A chip of its number alone
             // didn't say which picture it was
             var chip = agentsImages.Add(new Panel { Size = new Vector2(AGENT_IMAGE_THUMB, AGENT_IMAGE_THUMB), Radius = 5, Color = Skin?.Palette.Track ?? new Vector4(1, 1, 1, 0.08f), Outline = Skin?.BorderColor ?? Vector4.Zero, Tooltip = path });
-            if (!isPdf && ChatPicture(path) is { } picture)
+            if (isImage && ChatPicture(path) is { } picture)
             {
                 float fit = MathF.Min(AGENT_IMAGE_THUMB / picture.Width, AGENT_IMAGE_THUMB / picture.Height);
                 chip.Add(new Image { Texture = picture, Size = new Vector2(MathF.Round(picture.Width * fit), MathF.Round(picture.Height * fit)), Anchor = Origin.Center, Pivot = Origin.Center });
@@ -131,7 +132,8 @@ internal sealed partial class AgenticController
             chip.Add(new Button
             {
                 Style = "button_flat", Fill = UIFill.Both, Label = string.Empty, Animated = false,
-                Tooltip = Said("agents_panel.picture_open"), OnPressed = () => ShowPictureFull(path)
+                Tooltip = isImage ? Said("agents_panel.picture_open") : Path.GetFileName(path),
+                OnPressed = isImage ? () => ShowPictureFull(path) : () => OpenAttachedAttachment(path)
             });
             chip.Add(new Button
             {
@@ -144,6 +146,21 @@ internal sealed partial class AgenticController
                 }
             });
         }
+    }
+
+    private void OpenAttachedAttachment(string path)
+    {
+        if (!File.Exists(path))
+        {
+            Say(Said("documents.no_file", ("path", path)), error: true);
+            return;
+        }
+        if (IsPicture(path))
+        {
+            ShowPictureFull(path);
+            return;
+        }
+        OpenInBrowser(new Uri(Path.GetFullPath(path)).AbsoluteUri);
     }
 
     /// <summary>The room the chips take in the card, nothing while there are none.</summary>

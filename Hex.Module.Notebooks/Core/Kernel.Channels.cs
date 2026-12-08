@@ -66,7 +66,20 @@ internal sealed partial class Kernel
         if (to is not { Ready: true })
             return;
 
-        _ = to.SendAsync(message.ToFrames(key), stopToken).ContinueWith(sent => { _ = sent.Exception; }, TaskScheduler.Default);
+        _ = to.SendAsync(message.ToFrames(key), stopToken).ContinueWith(sent =>
+        {
+            Exception? error = sent.Exception?.InnerException ?? sent.Exception;
+            if (error is null)
+                return;
+            if ((stopToken.IsCancellationRequested || disposed || State == KernelState.Dead)
+                && error is OperationCanceledException or ObjectDisposedException)
+                return;
+
+            Note($"[{channel} send failed] {error.Message}");
+            Horizon.Logging.Log.Warning($"[Notebooks] Kernel {channel} send failed ({message.Type}): {error.Message}");
+            if (waiting.TryRemove(message.Id, out var pending))
+                pending.TrySetException(error);
+        }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
     }
 
     // Helper method to take in everything a channel says until the kernel goes

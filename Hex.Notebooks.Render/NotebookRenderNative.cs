@@ -22,11 +22,25 @@ public static unsafe partial class NotebookRenderNative
 {
     public const int AbiVersion = 1;
     public const int MaxSource = 4_000_000;
+    public const int MaxSvgElements = 50_000;
+    public const int MaxSvgDepth = 128;
+    public const int MaxUseExpansions = 50_000;
+    private const float MinDensity = 0.05f;
+    private const float MaxDensity = 16.0f;
+    private const float MinZoom = 0.1f;
+    private const float MaxZoom = 16.0f;
     private const int MaxSide = 4096;
     private const int MaxPixels = 8_000_000;
     private const float ExportText = 15.0f * 0.75f;
     private const float ExportDisplay = 18.0f * 0.75f;
     private const float ExportMargin = 2.0f;
+
+    private static readonly XNamespace SvgNamespace = "http://www.w3.org/2000/svg";
+    private static readonly HashSet<string> BlockedSvgElements = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "script", "foreignObject", "iframe", "object", "embed", "audio", "video",
+        "handler", "listener", "animate", "animateMotion", "animateTransform", "set", "discard"
+    };
 
     private static readonly ConcurrentDictionary<(string FontsDir, string Name), SKTypeface> Typefaces = new();
 
@@ -313,38 +327,89 @@ public static unsafe partial class NotebookRenderNative
 
     private static RenderedBitmap RenderSvgCore(string source, float density)
     {
+        density = ValidateDensity(density);
+        if (string.IsNullOrWhiteSpace(source))
+            throw new ArgumentException("SVG output is empty.");
         if (source.Length > MaxSource)
             throw new ArgumentException("SVG output exceeds the rendering limit.");
-        using var reader = XmlReader.Create(new StringReader(source), new XmlReaderSettings
+
+        var xmlSettings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Ignore,
             XmlResolver = null,
+            IgnoreComments = true,
+            IgnoreProcessingInstructions = true,
             MaxCharactersInDocument = MaxSource
-        });
+        };
+
+        // Enforce element count and nesting depth before building an XDocument tree.
+        int rawElementCount = 0;
+        using (var preReader = XmlReader.Create(new StringReader(source), xmlSettings))
+        {
+            while (preReader.Read())
+            {
+                if (preReader.NodeType == XmlNodeType.Element)
+                {
+                    if (++rawElementCount > MaxSvgElements)
+                        throw new ArgumentException($"SVG exceeds the maximum element count ({MaxSvgElements}).");
+                    if (preReader.Depth + 1 > MaxSvgDepth)
+                        throw new ArgumentException($"SVG exceeds the maximum nesting depth ({MaxSvgDepth}).");
+                }
+            }
+        }
+
+        using var reader = XmlReader.Create(new StringReader(source), xmlSettings);
         var document = XDocument.Load(reader);
-        if (document.Root?.Name.LocalName != "svg")
+        if (document.Root is not { } root
+            || root.Name.LocalName != "svg"
+            || (root.Name.Namespace != XNamespace.None && root.Name.Namespace != SvgNamespace))
             throw new ArgumentException("Output is not an SVG document.");
 
-        // Only embedded resources and document fragments may resolve. Never fetch a notebook's file or URL references.
-        foreach (XElement element in document.Descendants().ToList())
+        // Inject the SVG namespace on bare <svg> fragments so Svg.Skia renders them cleanly.
+        if (root.Name.Namespace == XNamespace.None)
         {
-            if (element.Name.LocalName is "script" or "foreignObject" || element.Name.LocalName == "style" && UnsafeCss(element.Value))
+            foreach (XElement element in root.DescendantsAndSelf())
+            {
+                if (element.Name.Namespace == XNamespace.None)
+                    element.Name = SvgNamespace + element.Name.LocalName;
+            }
+        }
+
+        // Only embedded resources and document fragments may resolve. Never fetch a notebook's file or URL references.
+        foreach (XElement element in root.DescendantsAndSelf().ToList())
+        {
+            if (element != root && element.Document is null)
+                continue;
+
+            string elementName = element.Name.LocalName;
+            if (BlockedSvgElements.Contains(elementName)
+                || (elementName.Equals("style", StringComparison.OrdinalIgnoreCase) && UnsafeCss(element.Value)))
             {
                 element.Remove();
                 continue;
             }
+
             foreach (XAttribute attribute in element.Attributes().ToList())
             {
+                if (attribute.IsNamespaceDeclaration)
+                    continue;
+
                 string name = attribute.Name.LocalName;
                 string value = attribute.Value.Trim();
-                if (name.StartsWith("on", StringComparison.OrdinalIgnoreCase)
-                    || name is "href" or "src" && !value.StartsWith('#') && !EmbeddedRaster(value)
-                    || UnsafeCss(value))
+                bool remove = name.StartsWith("on", StringComparison.OrdinalIgnoreCase)
+                    || attribute.Name == XNamespace.Xml + "base"
+                    || name.Equals("base", StringComparison.OrdinalIgnoreCase)
+                    || (name.Equals("src", StringComparison.OrdinalIgnoreCase) && !SafeHref(elementName, value))
+                    || (name.Equals("href", StringComparison.OrdinalIgnoreCase) && !SafeHref(elementName, value))
+                    || UnsafeCss(value);
+                if (remove)
                     attribute.Remove();
             }
         }
         foreach (var instruction in document.DescendantNodes().OfType<XProcessingInstruction>().ToList())
             instruction.Remove();
+
+        ValidateUseExpansion(root);
 
         using var svg = new SKSvg();
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(document.ToString(SaveOptions.DisableFormatting)));
@@ -354,6 +419,8 @@ public static unsafe partial class NotebookRenderNative
             throw new ArgumentException("SVG has no finite drawing area.");
         float scale = MathF.Min(density, MathF.Min(MaxSide / bounds.Width, MaxSide / bounds.Height));
         scale = MathF.Min(scale, MathF.Sqrt(MaxPixels / (bounds.Width * bounds.Height)));
+        if (!float.IsFinite(scale) || scale <= 0)
+            throw new ArgumentException("SVG has no usable drawing scale.");
         var (w, h, pixels) = Paint(bounds.Width * scale, bounds.Height * scale, canvas =>
         {
             canvas.Scale(scale);
@@ -361,11 +428,19 @@ public static unsafe partial class NotebookRenderNative
             canvas.DrawPicture(picture);
         });
 
-        return new RenderedBitmap(w, h, w / scale, h / scale, pixels);
+        float natW = w / scale;
+        float natH = h / scale;
+        if (!float.IsFinite(natW) || !float.IsFinite(natH) || natW <= 0 || natH <= 0)
+            throw new ArgumentException("SVG natural dimensions are not finite.");
+
+        return new RenderedBitmap(w, h, natW, natH, pixels);
     }
 
     private static RenderedBitmap RenderMathCore(string source, float density, bool prose, bool transparent, float width, float zoom)
     {
+        density = ValidateDensity(density);
+        zoom = ValidateZoom(zoom);
+        width = SanitizeWidth(width);
         if (source.Length > 32_000)
             throw new ArgumentException("Math output exceeds the rendering limit.");
         source = CommandBoundary().Replace(source, "$0 ");
@@ -398,6 +473,9 @@ public static unsafe partial class NotebookRenderNative
 
     private static RenderedBitmap RenderMarkdownMathCore(string source, string? fontsDir, float density, float width, float zoom)
     {
+        density = ValidateDensity(density);
+        zoom = ValidateZoom(zoom);
+        width = SanitizeWidth(width);
         if (source.Length > 32_000)
             throw new ArgumentException("Math output exceeds the rendering limit.");
         float size = 13 * zoom * density;
@@ -557,22 +635,152 @@ public static unsafe partial class NotebookRenderNative
         });
     }
 
+    private static float ValidateDensity(float density)
+    {
+        if (!float.IsFinite(density) || density <= 0)
+            throw new ArgumentException("Render density must be a finite positive number.", nameof(density));
+        return Math.Clamp(density, MinDensity, MaxDensity);
+    }
+
+    private static float ValidateZoom(float zoom)
+    {
+        if (!float.IsFinite(zoom) || zoom <= 0)
+            throw new ArgumentException("Render zoom must be a finite positive number.", nameof(zoom));
+        return Math.Clamp(zoom, MinZoom, MaxZoom);
+    }
+
+    private static float SanitizeWidth(float width) =>
+        float.IsFinite(width) && width > 0 ? width : 600.0f;
+
+    private static void ValidateUseExpansion(XElement root)
+    {
+        var byId = new Dictionary<string, XElement>(StringComparer.Ordinal);
+        foreach (XElement element in root.DescendantsAndSelf())
+        {
+            if (element.Attribute("id")?.Value is { Length: > 0 } id)
+                byId.TryAdd(id, element);
+        }
+
+        var visiting = new HashSet<XElement>();
+        var memo = new Dictionary<XElement, (long Nodes, int UseDepth)>();
+
+        (long Nodes, int UseDepth) Measure(XElement element)
+        {
+            if (memo.TryGetValue(element, out var cached))
+                return cached;
+            if (!visiting.Add(element))
+                throw new ArgumentException("SVG contains cyclic <use> references.");
+
+            long nodes = 1;
+            int maxUseDepth = 0;
+            foreach (XElement child in element.Elements())
+            {
+                var childSize = Measure(child);
+                nodes += childSize.Nodes;
+                if (childSize.UseDepth > maxUseDepth)
+                    maxUseDepth = childSize.UseDepth;
+                if (nodes > MaxUseExpansions)
+                    throw new ArgumentException($"SVG <use> expansion exceeds the rendering limit ({MaxUseExpansions}).");
+            }
+
+            if (element.Name.LocalName.Equals("use", StringComparison.OrdinalIgnoreCase))
+            {
+                string? href = element.Attributes()
+                    .FirstOrDefault(a => !a.IsNamespaceDeclaration && a.Name.LocalName.Equals("href", StringComparison.OrdinalIgnoreCase))
+                    ?.Value.Trim();
+                if (href is { Length: > 1 } && href[0] == '#' && byId.TryGetValue(href[1..], out XElement? target))
+                {
+                    var targetSize = Measure(target);
+                    nodes += targetSize.Nodes;
+                    int useDepth = targetSize.UseDepth + 1;
+                    if (useDepth > MaxSvgDepth)
+                        throw new ArgumentException($"SVG <use> nesting exceeds the rendering limit ({MaxSvgDepth}).");
+                    if (nodes > MaxUseExpansions)
+                        throw new ArgumentException($"SVG <use> expansion exceeds the rendering limit ({MaxUseExpansions}).");
+                    if (useDepth > maxUseDepth)
+                        maxUseDepth = useDepth;
+                }
+            }
+
+            visiting.Remove(element);
+            var measured = (nodes, maxUseDepth);
+            memo[element] = measured;
+            return measured;
+        }
+
+        foreach (XElement element in root.DescendantsAndSelf())
+            Measure(element);
+
+        long renderedNodes = 1;
+        foreach (XElement child in root.Elements())
+        {
+            renderedNodes += child.Name.LocalName.Equals("defs", StringComparison.OrdinalIgnoreCase)
+                ? 1
+                : Measure(child).Nodes;
+            if (renderedNodes > MaxUseExpansions)
+                throw new ArgumentException($"SVG <use> expansion exceeds the rendering limit ({MaxUseExpansions}).");
+        }
+    }
+
+    private static bool SafeHref(string elementName, string value)
+    {
+        string href = value.Trim();
+        if (href.StartsWith('#'))
+            return true;
+        return elementName.Equals("image", StringComparison.OrdinalIgnoreCase) && EmbeddedRaster(href);
+    }
+
     private static bool EmbeddedRaster(string value) =>
-        value.StartsWith("data:image/png;base64,", StringComparison.OrdinalIgnoreCase)
-        || value.StartsWith("data:image/jpeg;base64,", StringComparison.OrdinalIgnoreCase)
-        || value.StartsWith("data:image/gif;base64,", StringComparison.OrdinalIgnoreCase);
+        DataImageRegex().IsMatch(value.Trim());
+
+    private static string StripCssComments(string value, out bool unclosed)
+    {
+        unclosed = false;
+        int first = value.IndexOf("/*", StringComparison.Ordinal);
+        if (first < 0)
+            return value;
+
+        var sb = new StringBuilder(value.Length);
+        int pos = 0;
+        while (first >= 0)
+        {
+            sb.Append(value, pos, first - pos);
+            int end = value.IndexOf("*/", first + 2, StringComparison.Ordinal);
+            if (end < 0)
+            {
+                unclosed = true;
+                return sb.ToString();
+            }
+            pos = end + 2;
+            first = value.IndexOf("/*", pos, StringComparison.Ordinal);
+        }
+        sb.Append(value, pos, value.Length - pos);
+        return sb.ToString();
+    }
 
     private static bool UnsafeCss(string value)
     {
-        if (value.Contains("@import", StringComparison.OrdinalIgnoreCase) || value.Contains('\\'))
+        if (string.IsNullOrEmpty(value))
+            return false;
+        if (value.Contains('\\'))
             return true;
-        int start = 0;
-        while ((start = value.IndexOf("url(", start, StringComparison.OrdinalIgnoreCase)) >= 0)
+
+        string stripped = StripCssComments(value, out bool unclosedComment);
+        if (unclosedComment)
+            return true;
+
+        if (stripped.Contains("@import", StringComparison.OrdinalIgnoreCase)
+            || ExpressionCallRegex().IsMatch(stripped)
+            || JavascriptSchemeRegex().IsMatch(stripped))
+            return true;
+
+        if (!stripped.Contains("url", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        foreach (Match match in CssUrlRegex().Matches(stripped))
         {
-            int end = value.IndexOf(')', start + 4);
-            if (end < 0 || !value[(start + 4)..end].Trim().Trim('\'', '"').StartsWith('#'))
+            if (!match.Groups["to"].Value.Trim().StartsWith('#'))
                 return true;
-            start = end + 1;
         }
         return false;
     }
@@ -684,4 +892,16 @@ public static unsafe partial class NotebookRenderNative
 
     [GeneratedRegex(@"\*\*(.+?)\*\*|`([^`]+)`|\*([^*]+)\*")]
     private static partial Regex InlineStyleTokens();
+
+    [GeneratedRegex(@"\burl\s*\(\s*['""]?(?<to>[^'"")]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CssUrlRegex();
+
+    [GeneratedRegex(@"\bexpression\s*\(", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExpressionCallRegex();
+
+    [GeneratedRegex(@"\bjavascript\s*:", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex JavascriptSchemeRegex();
+
+    [GeneratedRegex(@"^data:image/(png|jpe?g|gif|webp);base64,\s*[A-Za-z0-9+/][A-Za-z0-9+/=\s]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DataImageRegex();
 }

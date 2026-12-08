@@ -80,6 +80,8 @@ internal sealed partial class NotebookController
                 frame.Outline = NotebookOutline();
             view.StateShown = -1;
             ColourOutputs(view.Card);
+            if (view.Written is not null && NotebookMermaid.MayHave(view.Cell.Source))
+                view.Shown = null;
         }
     }
 

@@ -66,6 +66,7 @@ internal sealed partial class PhotoScene
             SetFullscreen(false);
         loader.Clear();
         view.Picture = null;
+        view.ImagePath = null;
         textures.Clear();
         thumbs.Clear();
         watch.Stop();
@@ -74,6 +75,10 @@ internal sealed partial class PhotoScene
         folder = null;
         shownPath = null;
         problems.Clear();
+        knownFullBytes.Clear();
+        decodeRetries.Clear();
+        priorityOrder.Clear();
+        deletingPaths.Clear();
         wanted.Clear();
         uploading.Clear();
         held.Clear();

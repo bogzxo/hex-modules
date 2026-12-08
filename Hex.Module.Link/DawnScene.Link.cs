@@ -335,6 +335,7 @@ internal sealed partial class LinkController
         LinkLiveStopAll();
         LinkDocumentStop();
         LinkShareStopAll();
+        LinkDevicesRowsStop();
         StopLinkAssistant();
         LinkTalkFlush();
         link?.Dispose(); link = null;

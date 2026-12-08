@@ -110,7 +110,8 @@ internal sealed partial class AgenticController
         agentsMention = agentsView.Add(new StackPanel
         {
             Anchor = Origin.Bottom, Pivot = Origin.Bottom, Fill = UIFill.Horizontal, Position = new Vector2(0, agentsComposeTall + 4),
-            Padding = new UIEdges(4, 4, 4, 4), Spacing = 0, Color = ground with { W = 1.0f }, Radius = 8
+            Padding = new UIEdges(4, 4, 4, 4), Spacing = 0, Color = ground with { W = 1.0f }, Radius = 8,
+            PreserveFocus = true
         });
         agentsMention.Add(new Label { Text = UIRichText.Literal(Said("agents_panel.mention_head")), TextScale = 0.11f, Dim = true, Align = Origin.Left, Fill = UIFill.Horizontal, Size = new Vector2(0, 18) });
         foreach (var (icon, label, taken) in picks)

@@ -178,7 +178,8 @@ internal sealed partial class AgenticController
             });
         }
 
-        forked.Restore(source.Title, clonedEntries, source.Dropped);
+        int dropped = CopyForkedHistory(hub.History, source.Key, forked.Key, source.Dropped);
+        forked.Restore(source.Title, clonedEntries, dropped);
         forked.Name = $"{source.Shown} (fork)";
         agentChats.Add(forked);
         OpenAgentChat(forked);
@@ -195,8 +196,13 @@ internal sealed partial class AgenticController
         ShowDraftOf(chat);
     }
 
-    // What the person was writing in each chat and not sent yet, the code it was about with it, put back when the chat is
-    private readonly Dictionary<HexAgentChat, (string Text, AgentDraftContext? Context)> agentDrafts = [];
+    internal static int CopyForkedHistory(HexAgentHistory? history, string sourceKey, string forkedKey, int sourceDropped) =>
+        sourceDropped > 0 && history?.Copy(sourceKey, forkedKey) == true ? sourceDropped : 0;
+
+    // What the person was writing in each chat and not sent yet, the code and staged attachments it was about with it,
+    // put back when the chat is shown again.
+    private sealed record AgentDraft(string Text, AgentDraftContext? Context, string[] Images);
+    private readonly Dictionary<HexAgentChat, AgentDraft> agentDrafts = [];
 
     /// <summary>
     /// A chat on screen in place of the one before, what was being written for that one kept with it and what was being
@@ -206,16 +212,18 @@ internal sealed partial class AgenticController
     {
         if (agentChat is not null && HasAgentChat(agentChat) && agentsInput is not null)
         {
-            if (!AgentsInputEmpty() || agentDraftContext is not null)
-                agentDrafts[agentChat] = (agentsInput.Text, agentDraftContext);
+            if (!AgentsInputEmpty() || agentDraftContext is not null || agentImages.Count > 0)
+                agentDrafts[agentChat] = new AgentDraft(agentsInput.Text, agentDraftContext, [.. agentImages]);
             else
                 agentDrafts.Remove(agentChat);
         }
 
         agentChat = chat;
-        if (chat is not null && agentDrafts.Remove(chat, out var draft))
+        agentImages.Clear();
+        if (chat is not null && agentDrafts.Remove(chat, out AgentDraft? draft))
         {
             agentDraftContext = draft.Context;
+            agentImages.AddRange(draft.Images);
             if (agentsInput is not null)
             {
                 agentsInput.Text = draft.Text;
@@ -229,6 +237,8 @@ internal sealed partial class AgenticController
             if (agentsInput is not null && !AgentsInputEmpty())
                 agentsInput.Text = string.Empty;
         }
+        agentImagesVersion++;
+        agentsOptionsDrawn = string.Empty;
     }
 
     /// <summary>
@@ -299,6 +309,14 @@ internal sealed partial class AgenticController
 
         StopAgent(chat, withStarted: true);
         host.RemovePrivateAgentRoot(chat.Id);
+        if (chat.LocalWorktreePath is { Length: > 0 } wtPath && chat.LocalWorktreeSourceRepo is { Length: > 0 } wtRepo)
+        {
+            string? wtBranch = chat.LocalWorktreeBranch;
+            chat.LocalWorktreePath = null;
+            chat.LocalWorktreeSourceRepo = null;
+            chat.LocalWorktreeBranch = null;
+            _ = Task.Run(() => Hex.Core.Git.HexLocalWorktrees.Remove(wtRepo, wtPath, wtBranch));
+        }
         ForgetAgentReview(chat);
         EvictAgentRowCache(chat.Id);
         if (agentRowsFor.Chat == chat && chatSvgPictures.Count != 0)

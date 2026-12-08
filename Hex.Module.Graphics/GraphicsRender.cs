@@ -21,10 +21,9 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
     private const string LibraryName = "Hex.Notebooks.Render";
     private const int ExpectedAbiVersion = 1;
 
-    private static readonly Lock BackendGate = new();
-    private static bool backendInitialized;
-    private static NativeExports? nativeExports;
-    private static ManagedFallback? managedFallback;
+    private static readonly BackendSlot Backend = new();
+    private static NativeExports? nativeExports => Backend.Native;
+    private static ManagedFallback? managedFallback => Backend.Managed;
 
     /// <param name="density">How many pixels a unit of the layout is, see <see cref="GraphicsRender.LeastDensity"/>.</param>
     public GraphicPixels Svg(string source, float density)
@@ -54,7 +53,7 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
             return UnpackManagedBitmap(rc, w, h, natW, natH, pixels, error);
         }
 
-        throw new InvalidOperationException("Graphics rendering library is not installed.");
+        throw BackendUnavailableException();
     }
 
     /// <param name="density">How many pixels a unit of the layout is, see <see cref="GraphicsRender.LeastDensity"/>.</param>
@@ -85,8 +84,11 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
             return UnpackManagedBitmap(rc, w, h, natW, natH, pixels, error);
         }
 
-        throw new InvalidOperationException("Graphics rendering library is not installed.");
+        throw BackendUnavailableException();
     }
+
+    private static InvalidOperationException BackendUnavailableException() =>
+        new(Backend.Error ?? "Graphics rendering library is not installed.");
 
     private static void EnsureEnabled()
     {
@@ -129,57 +131,187 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
         throw rc == 1 ? new ArgumentException(message) : new InvalidOperationException(message);
     }
 
-    private static void EnsureBackend()
-    {
-        if (Volatile.Read(ref backendInitialized))
-            return;
+    private static void EnsureBackend() =>
+        Backend.Ensure(
+            static () =>
+            {
+                var exports = TryLoadNative(out string? err);
+                return (exports, err);
+            },
+            static () =>
+            {
+                var fallback = TryLoadManagedFallback(out string? err);
+                return (fallback, err);
+            },
+            static () => HexNativeModule.ExistsOnDisk(LibraryName),
+            static message =>
+            {
+                Horizon.Logging.Log.Error($"[Graphics] {message}");
+                Console.Error.WriteLine($"Hex: {message}");
+            });
 
-        lock (BackendGate)
+    internal sealed class BackendSlot
+    {
+        private readonly Lock gate = new();
+        private bool initialized;
+        private NativeExports? native;
+        private ManagedFallback? managed;
+        private string? error;
+        private string? loggedError;
+
+        public bool IsInitialized => Volatile.Read(ref initialized);
+        public NativeExports? Native => Volatile.Read(ref native);
+        public ManagedFallback? Managed => Volatile.Read(ref managed);
+        public string? Error => Volatile.Read(ref error);
+
+        public void Ensure(
+            Func<(NativeExports? Exports, string? Error)> loadNative,
+            Func<(ManagedFallback? Fallback, string? Error)> loadManaged,
+            Func<bool> nativeExistsOnDisk,
+            Action<string> logError)
         {
-            if (backendInitialized)
+            if (Volatile.Read(ref initialized))
                 return;
 
-            nativeExports = TryLoadNative();
-            // A development build carries the managed module. Try it whenever the native module is unavailable.
-            if (nativeExports is null)
-                managedFallback = TryLoadManagedFallback();
+            lock (gate)
+            {
+                if (initialized)
+                    return;
 
-            Volatile.Write(ref backendInitialized, true);
+                (NativeExports? loadedNative, string? nativeError) = loadNative();
+                if (loadedNative is not null)
+                {
+                    Volatile.Write(ref native, loadedNative);
+                    Volatile.Write(ref managed, null);
+                    Volatile.Write(ref error, null);
+                    loggedError = null;
+                    Volatile.Write(ref initialized, true);
+                    return;
+                }
+
+                // A development build carries the managed module. Try it whenever the native module is unavailable.
+                (ManagedFallback? loadedManaged, string? managedError) = loadManaged();
+                if (loadedManaged is not null)
+                {
+                    if (nativeError is not null && nativeExistsOnDisk())
+                        LogOnce(nativeError, logError);
+                    Volatile.Write(ref native, null);
+                    Volatile.Write(ref managed, loadedManaged);
+                    Volatile.Write(ref error, null);
+                    Volatile.Write(ref initialized, true);
+                    return;
+                }
+
+                string combined = CombineBackendErrors(nativeError, managedError);
+                Volatile.Write(ref error, combined);
+                LogOnce(combined, logError);
+            }
+        }
+
+        private void LogOnce(string message, Action<string> logError)
+        {
+            if (string.Equals(loggedError, message, StringComparison.Ordinal))
+                return;
+            loggedError = message;
+            logError(message);
         }
     }
 
-    private static NativeExports? TryLoadNative()
+    internal static string CombineBackendErrors(string? nativeError, string? managedError)
     {
-        HexNativeModule module = HexNativeModule.TryLoad(LibraryName);
-        if (!module.IsLoaded)
-            return null;
+        if (string.IsNullOrWhiteSpace(nativeError))
+            return string.IsNullOrWhiteSpace(managedError) ? "Graphics rendering library is not installed." : managedError;
+        if (string.IsNullOrWhiteSpace(managedError))
+            return nativeError;
+        return $"{nativeError} Fallback failed: {managedError}";
+    }
 
-        if (!module.TryGetExport("hex_nb_abi_version", out nint verAddr)
-            || !module.TryGetExport("hex_nb_free", out nint freeAddr)
-            || !module.TryGetExport("hex_nb_render_svg", out nint svgAddr)
-            || !module.TryGetExport("hex_nb_render_math", out nint mathAddr)
-            || !module.TryGetExport("hex_nb_render_markdown_math", out nint mdMathAddr)
-            || !module.TryGetExport("hex_nb_render_math_svg", out nint mathSvgAddr))
+    private static NativeExports? TryLoadNative(out string? error) =>
+        TryLoadNativeModule(HexNativeModule.TryLoad(LibraryName), ExpectedAbiVersion, out error);
+
+    internal static NativeExports? TryLoadNativeModule(HexNativeModule module, int expectedAbiVersion, out string? error) =>
+        ValidateNativeExports(
+            module.IsLoaded,
+            module.ResolvedPath,
+            module.LoadError,
+            symbol => module.TryGetExport(symbol, out nint addr) ? addr : null,
+            expectedAbiVersion,
+            out error);
+
+    internal static NativeExports? ValidateNativeExports(
+        bool isLoaded,
+        string? resolvedPath,
+        string? loadError,
+        Func<string, nint?> getExport,
+        int expectedAbiVersion,
+        out string? error)
+    {
+        if (!isLoaded)
+        {
+            error = !string.IsNullOrWhiteSpace(loadError)
+                ? loadError
+                : $"Failed to load native graphics library '{resolvedPath ?? LibraryName}'.";
             return null;
+        }
+
+        string location = resolvedPath ?? LibraryName;
+        if (getExport("hex_nb_abi_version") is not { } verAddr)
+        {
+            error = $"Native graphics library '{location}' is missing required export 'hex_nb_abi_version'.";
+            return null;
+        }
+        if (getExport("hex_nb_free") is not { } freeAddr)
+        {
+            error = $"Native graphics library '{location}' is missing required export 'hex_nb_free'.";
+            return null;
+        }
+        if (getExport("hex_nb_render_svg") is not { } svgAddr)
+        {
+            error = $"Native graphics library '{location}' is missing required export 'hex_nb_render_svg'.";
+            return null;
+        }
+        if (getExport("hex_nb_render_math") is not { } mathAddr)
+        {
+            error = $"Native graphics library '{location}' is missing required export 'hex_nb_render_math'.";
+            return null;
+        }
+        if (getExport("hex_nb_render_markdown_math") is not { } mdMathAddr)
+        {
+            error = $"Native graphics library '{location}' is missing required export 'hex_nb_render_markdown_math'.";
+            return null;
+        }
+        if (getExport("hex_nb_render_math_svg") is not { } mathSvgAddr)
+        {
+            error = $"Native graphics library '{location}' is missing required export 'hex_nb_render_math_svg'.";
+            return null;
+        }
 
         var abiVersion = (delegate* unmanaged[Cdecl]<int>)verAddr;
-        if (abiVersion() != ExpectedAbiVersion)
+        int actualAbiVersion = abiVersion();
+        if (actualAbiVersion != expectedAbiVersion)
+        {
+            error = $"Native graphics library '{location}' has ABI version {actualAbiVersion}, expected {expectedAbiVersion}.";
             return null;
+        }
 
+        error = null;
         return new NativeExports(freeAddr, svgAddr, mathAddr, mdMathAddr, mathSvgAddr);
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The managed renderer is an external, untrimmed development module. NativeAOT rejects managed assembly loading.")]
     [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "The managed renderer is an external, untrimmed development module. NativeAOT rejects managed assembly loading.")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "NativeAOT rejects managed assembly loading, and the fallback reports the exception.")]
-    private static ManagedFallback? TryLoadManagedFallback()
+    private static ManagedFallback? TryLoadManagedFallback(out string? error)
     {
         string? dllPath = null;
         try
         {
             dllPath = FindManagedModulePath();
             if (dllPath is null)
+            {
+                error = null;
                 return null;
+            }
 
             var alc = new NotebookManagedLoadContext(dllPath);
             Assembly assembly = alc.LoadFromAssemblyPath(dllPath);
@@ -188,6 +320,7 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
                 type.GetMethod(name, BindingFlags.Public | BindingFlags.Static)
                 ?? throw new MissingMethodException(type.FullName, name);
 
+            error = null;
             return new ManagedFallback(
                 Export("RenderSvgManaged").CreateDelegate<RenderSvgDelegate>(),
                 Export("RenderMathManaged").CreateDelegate<RenderMathDelegate>(),
@@ -196,7 +329,9 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
         }
         catch (Exception e)
         {
-            Console.Error.WriteLine($"Hex: Could not load the managed graphics renderer ({dllPath ?? LibraryName}). {e}");
+            error = $"Could not load the managed graphics renderer ({dllPath ?? LibraryName}): {e.Message}";
+            Horizon.Logging.Log.Error($"[Graphics] {error}");
+            Console.Error.WriteLine($"Hex: {error} {e}");
             return null;
         }
     }
@@ -218,7 +353,7 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
         return null;
     }
 
-    private sealed class NativeExports(nint freeAddr, nint svgAddr, nint mathAddr, nint mdMathAddr, nint mathSvgAddr)
+    internal sealed class NativeExports(nint freeAddr, nint svgAddr, nint mathAddr, nint mdMathAddr, nint mathSvgAddr)
     {
         public readonly delegate* unmanaged[Cdecl]<byte*, void> Free = (delegate* unmanaged[Cdecl]<byte*, void>)freeAddr;
 
@@ -235,12 +370,12 @@ internal sealed unsafe partial class GraphicsRenderBackend : IGraphicsService
             (delegate* unmanaged[Cdecl]<byte*, int, int, byte**, int*, float*, float*, float*, int>)mathSvgAddr;
     }
 
-    private delegate int RenderSvgDelegate(string source, float density, out int width, out int height, out float natW, out float natH, out byte[] pixels, out string? error);
-    private delegate int RenderMathDelegate(string source, float density, bool prose, bool transparent, float width, float zoom, out int outW, out int outH, out float natW, out float natH, out byte[] pixels, out string? error);
-    private delegate int RenderMarkdownMathDelegate(string source, string? fontsDir, float density, float width, float zoom, out int outW, out int outH, out float natW, out float natH, out byte[] pixels, out string? error);
-    private delegate bool RenderMathSvgDelegate(string tex, bool display, out string? svg, out float width, out float height, out float descent);
+    internal delegate int RenderSvgDelegate(string source, float density, out int width, out int height, out float natW, out float natH, out byte[] pixels, out string? error);
+    internal delegate int RenderMathDelegate(string source, float density, bool prose, bool transparent, float width, float zoom, out int outW, out int outH, out float natW, out float natH, out byte[] pixels, out string? error);
+    internal delegate int RenderMarkdownMathDelegate(string source, string? fontsDir, float density, float width, float zoom, out int outW, out int outH, out float natW, out float natH, out byte[] pixels, out string? error);
+    internal delegate bool RenderMathSvgDelegate(string tex, bool display, out string? svg, out float width, out float height, out float descent);
 
-    private sealed record ManagedFallback(
+    internal sealed record ManagedFallback(
         RenderSvgDelegate RenderSvg,
         RenderMathDelegate RenderMath,
         RenderMarkdownMathDelegate RenderMarkdownMath,

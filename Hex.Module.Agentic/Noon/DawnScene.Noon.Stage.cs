@@ -28,7 +28,7 @@ internal sealed partial class AgenticController
     private NoonStage noonStage = NoonStage.Chat;
     private StackPanel noonTabs = null!;
     private readonly Button[] noonTabButtons = new Button[4];
-    private readonly Panel[] noonTabPanels = new Panel[4], noonTabLines = new Panel[4];
+    private readonly Panel[] noonTabPanels = new Panel[4];
     private readonly Label[] noonTabKeys = new Label[4];
     private const float TAB_MIN = 60.0f, TAB_GAP = 10.0f;
     // What the tabs were last fitted to: the room, the counts, and the skin with its theme, text scale and accent, so a
@@ -80,8 +80,8 @@ internal sealed partial class AgenticController
             float width = keys ? expanded[i] : compact[i];
             noonTabPanels[i].Size = new Vector2(width, 26);
             noonTabKeys[i].Visible = keys;
-            noonTabLines[i].Size = new Vector2(MathF.Max(8, width - 16), 2);
-            noonTabLines[i].Color = skin.AccentColor with { W = 1 };
+
+
         }
 
         noonTabsFitted = fitted;
@@ -150,7 +150,7 @@ internal sealed partial class AgenticController
                 Text = UIRichText.Literal(shownKey), TextScale = 0.11f, Dim = true, Anchor = Origin.Right, Pivot = Origin.Right, Position = new Vector2(-8, 0)
             });
             // The selected tab's mark, an accent line under it besides its fill
-            noonTabLines[(int)stage] = tab.Add(new Panel { Anchor = Origin.Bottom, Pivot = Origin.Bottom, Size = new Vector2(TAB_MIN, 2), Radius = 1, Visible = false });
+
         }
 
         (noonInbox, noonInboxRows) = StagePanel();
@@ -218,7 +218,7 @@ internal sealed partial class AgenticController
         for (int i = 0; i < noonTabButtons.Length; i++)
         {
             noonTabButtons[i].Selected = i == (int)noonStage;
-            noonTabLines[i].Visible = i == (int)noonStage;
+
         }
 
         if (noonStage == NoonStage.Chat)

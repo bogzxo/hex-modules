@@ -1,0 +1,13 @@
+{
+  "id": "local_ai",
+  "version": "4.0.2",
+  "hostAbi": "hex-module-v1",
+  "kind": "managed",
+  "entryAssembly": "Hex.Module.LocalAi.dll",
+  "entryType": "Hex.Module.LocalAi.LocalAiModulePlugin",
+  "requires": [],
+  "files": [
+    "Hex.Module.LocalAi.dll",
+    "Hex.Module.LocalAi.deps.json"
+  ]
+}

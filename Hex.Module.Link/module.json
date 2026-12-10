@@ -1,0 +1,13 @@
+{
+  "id": "link",
+  "version": "4.0.2",
+  "hostAbi": "hex-module-v1",
+  "kind": "managed",
+  "entryAssembly": "Hex.Module.Link.dll",
+  "entryType": "Hex.Module.Link.LinkModulePlugin",
+  "requires": [],
+  "files": [
+    "Hex.Module.Link.dll",
+    "Hex.Module.Link.deps.json"
+  ]
+}

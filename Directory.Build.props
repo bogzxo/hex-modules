@@ -9,4 +9,12 @@
     <HorizonRoot Condition="'$(HorizonRoot)' == ''">$(HexRoot)horizon\</HorizonRoot>
     <HexModulesRoot Condition="'$(HexModulesRoot)' == ''">$(MSBuildThisFileDirectory)</HexModulesRoot>
   </PropertyGroup>
+
+  <!-- Managed module libraries emit .deps.json and copy module.json into their own output directory (never colliding in static/test graphs). -->
+  <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('Hex.Module.')) and '$(PublishAot)' != 'true'">
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+  <Target Name="CopyModuleManifestToOutDir" AfterTargets="Build" Condition="$(MSBuildProjectName.StartsWith('Hex.Module.')) and Exists('$(MSBuildProjectDirectory)\module.json')">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\module.json" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

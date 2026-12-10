@@ -1,0 +1,13 @@
+{
+  "id": "horizon",
+  "version": "4.0.2",
+  "hostAbi": "hex-module-v1",
+  "kind": "managed",
+  "entryAssembly": "Hex.Module.Horizon.dll",
+  "entryType": "Hex.Module.Horizon.HorizonModulePlugin",
+  "requires": [],
+  "files": [
+    "Hex.Module.Horizon.dll",
+    "Hex.Module.Horizon.deps.json"
+  ]
+}

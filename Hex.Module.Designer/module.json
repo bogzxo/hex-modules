@@ -1,0 +1,13 @@
+{
+  "id": "designer",
+  "version": "4.0.2",
+  "hostAbi": "hex-module-v1",
+  "kind": "managed",
+  "entryAssembly": "Hex.Module.Designer.dll",
+  "entryType": "Hex.Module.Designer.DesignerModulePlugin",
+  "requires": [],
+  "files": [
+    "Hex.Module.Designer.dll",
+    "Hex.Module.Designer.deps.json"
+  ]
+}

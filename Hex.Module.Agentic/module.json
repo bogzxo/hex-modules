@@ -1,0 +1,13 @@
+{
+  "id": "agentic",
+  "version": "4.0.2",
+  "hostAbi": "hex-module-v1",
+  "kind": "managed",
+  "entryAssembly": "Hex.Module.Agentic.dll",
+  "entryType": "Hex.Module.Agentic.AgenticModulePlugin",
+  "requires": [],
+  "files": [
+    "Hex.Module.Agentic.dll",
+    "Hex.Module.Agentic.deps.json"
+  ]
+}

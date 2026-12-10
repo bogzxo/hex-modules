@@ -1,0 +1,15 @@
+{
+  "id": "notebooks",
+  "version": "4.0.2",
+  "hostAbi": "hex-module-v1",
+  "kind": "managed",
+  "entryAssembly": "Hex.Module.Notebooks.dll",
+  "entryType": "Hex.Module.Notebooks.NotebooksModulePlugin",
+  "requires": [
+    "graphics"
+  ],
+  "files": [
+    "Hex.Module.Notebooks.dll",
+    "Hex.Module.Notebooks.deps.json"
+  ]
+}

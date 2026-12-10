@@ -10,9 +10,10 @@
     <HexModulesRoot Condition="'$(HexModulesRoot)' == ''">$(MSBuildThisFileDirectory)</HexModulesRoot>
   </PropertyGroup>
 
-  <!-- Managed module libraries emit .deps.json and copy module.json into their own output directory (never colliding in static/test graphs). -->
+  <!-- Managed module libraries emit .deps.json and copy module.json into their own output directory without duplicating host native runtimes. -->
   <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('Hex.Module.')) and '$(PublishAot)' != 'true'">
-    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <GenerateDependencyFile>true</GenerateDependencyFile>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
   </PropertyGroup>
   <Target Name="CopyModuleManifestToOutDir" AfterTargets="Build" Condition="$(MSBuildProjectName.StartsWith('Hex.Module.')) and Exists('$(MSBuildProjectDirectory)\module.json')">
     <Copy SourceFiles="$(MSBuildProjectDirectory)\module.json" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />

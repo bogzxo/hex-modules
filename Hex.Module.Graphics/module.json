@@ -1,6 +1,6 @@
 {
   "id": "graphics",
-  "version": "4.0.2",
+  "version": "4.0.9",
   "hostAbi": "hex-module-v1",
   "kind": "managed",
   "entryAssembly": "Hex.Module.Graphics.dll",
